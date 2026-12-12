@@ -1,0 +1,461 @@
+mod engine;
+use engine::{An, Engine, Ev, Job};
+use eframe::egui::*;
+use pgn_reader::{BufferedReader, Skip, Visitor};
+use shakmaty::{fen::Fen, san::SanPlus, uci::UciMove as Uci, Board, CastlingMode, Chess, Color, EnPassantMode, Move, Piece, Position, Role, Square};
+use std::{str::FromStr, sync::mpsc::{channel, Receiver, Sender}};
+use wasm_bindgen::JsCast;
+
+const FONT: &[u8] = include_bytes!("../assets/DejaVuSans.ttf");
+const CLS: [(&str, Color32, &str); 6] = [("!!", Color32::from_rgb(38, 193, 176), "Brilliant"), ("!", Color32::from_rgb(92, 139, 222), "Great move"), ("★", Color32::from_rgb(129, 182, 76), "Best"), ("?!", Color32::from_rgb(240, 205, 70), "Inaccuracy"), ("?", Color32::from_rgb(239, 156, 36), "Mistake"), ("??", Color32::from_rgb(214, 57, 52), "Blunder")];
+const LIGHT: Color32 = Color32::from_rgb(240, 217, 181);
+const DARK: Color32 = Color32::from_rgb(181, 136, 99);
+
+// ---------- chess maths ----------
+fn wp(cp: f64) -> f64 { 50. + 50. * (2. / (1. + (-0.00368208 * cp.clamp(-1500., 1500.)).exp()) - 1.) }
+fn macc(l: f64) -> f64 { (103.1668 * (-0.04354 * l).exp() - 3.1669).clamp(0., 100.) }
+fn sv(r: Role) -> i32 { match r { Role::Pawn => 1, Role::Knight | Role::Bishop => 3, Role::Rook => 5, Role::Queen => 9, Role::King => 100 } }
+fn mat(b: &Board, c: Color) -> i32 { Role::ALL.iter().map(|&r| if r == Role::King { 0 } else { sv(r) * (b.by_color(c) & b.by_role(r)).count() as i32 }).sum() }
+fn caps(b: &Board, c: Color) -> Vec<Role> { let mut v = vec![]; for (r, n) in [(Role::Queen, 1), (Role::Rook, 2), (Role::Bishop, 2), (Role::Knight, 2), (Role::Pawn, 8)] { for _ in (b.by_color(c) & b.by_role(r)).count()..n { v.push(r) } } v }
+fn ft(m: &Move) -> (Square, Square, Option<Role>) { match m.to_uci(CastlingMode::Standard) { Uci::Normal { from, to, promotion } => (from, to, promotion), _ => unreachable!() } }
+fn us(m: &Move) -> String { m.to_uci(CastlingMode::Standard).to_string() }
+fn fen(p: &Chess) -> String { Fen::from_position(p.clone(), EnPassantMode::Legal).to_string() }
+fn etext(cp: i32, m: Option<i32>) -> String { match m { Some(0) => "#".into(), Some(m) => format!("{}M{}", if m < 0 { "-" } else { "" }, m.abs()), None => format!("{:+.1}", cp as f32 / 100.) } }
+fn kind(a: &Chess, m: &Move, b: &Chess) -> usize { let _ = a; if b.is_game_over() { 4 } else if b.is_check() { 2 } else if m.is_castle() { 3 } else if m.is_capture() { 1 } else { 0 } }
+
+/// Static exchange: max material `c` gains by starting a capture sequence on `sq`.
+fn see(b: &Board, sq: Square, c: Color) -> i32 {
+    let (Some(v), Some(f)) = (b.role_at(sq), b.attacks_to(sq, c, b.occupied()).into_iter().min_by_key(|&s| sv(b.role_at(s).unwrap()))) else { return 0 };
+    if b.role_at(f) == Some(Role::King) && b.attacks_to(sq, !c, b.occupied()).any() { return 0 }
+    let mut b2 = b.clone();
+    let p = b2.remove_piece_at(f).unwrap();
+    b2.set_piece_at(sq, p);
+    (sv(v) - see(&b2, sq, !c)).max(0)
+}
+fn sac(pos: &Chess, m: &Move, prev: Option<Square>) -> bool {
+    let (_, t, pr) = ft(m);
+    if matches!(m.role(), Role::Pawn | Role::King) || pr.is_some() || (prev == Some(t) && m.is_capture()) { return false }
+    let Ok(n) = pos.clone().play(m) else { return false };
+    see(n.board(), t, n.turn()) - m.capture().map_or(0, sv) >= 2
+}
+
+// ---------- sound ----------
+fn synth(k: usize) -> Vec<f32> {
+    let sr = 44100.;
+    let p: &[(f32, f32, f32, f32)] = match k { // start, freq (0 = noise), duration, gain
+        0 => &[(0., 180., 0.09, 1.), (0., 0., 0.03, 0.8)],
+        1 => &[(0., 140., 0.14, 1.), (0., 0., 0.08, 1.2)],
+        2 => &[(0., 180., 0.09, 0.9), (0., 0., 0.03, 0.7), (0.06, 880., 0.14, 0.6), (0.15, 1318., 0.2, 0.5)],
+        3 => &[(0., 180., 0.09, 1.), (0., 0., 0.03, 0.8), (0.12, 180., 0.09, 1.), (0.12, 0., 0.03, 0.8)],
+        _ => &[(0., 523., 0.55, 0.8), (0.12, 659., 0.55, 0.8), (0.24, 784., 0.55, 0.8), (0.36, 1047., 0.7, 0.9)],
+    };
+    let mut b = vec![0f32; p.iter().map(|x| ((x.0 + x.2) * sr) as usize + 1).max().unwrap()];
+    let mut s = 1u32;
+    for &(t0, f, d, g) in p {
+        let (m, o) = ((d * sr) as usize, (t0 * sr) as usize);
+        for i in 0..m {
+            let t = i as f32 / sr;
+            let v = if f > 0. { (6.2832 * f * t).sin() + 0.35 * (12.5664 * f * t).sin() } else { s = s.wrapping_mul(1664525).wrapping_add(1013904223); (s >> 16) as f32 / 32768. - 1. };
+            b[o + i] += v * g * 0.3 * (-7. * i as f32 / m as f32).exp();
+        }
+    }
+    b
+}
+
+// ---------- UI ----------
+fn glyph(r: Role) -> char { match r { Role::King => '♚', Role::Queen => '♛', Role::Rook => '♜', Role::Bishop => '♝', Role::Knight => '♞', Role::Pawn => '♟' } }
+fn pf(s: f32) -> FontId { FontId::new(s, FontFamily::Name("pc".into())) }
+fn piece(p: &Painter, c: Pos2, s: f32, pc: Piece) {
+    let (fi, ed) = if pc.color == Color::White { (Color32::WHITE, Color32::BLACK) } else { (Color32::from_gray(40), Color32::from_gray(225)) };
+    for (x, y) in [(-1.5, 0.), (1.5, 0.), (0., -1.5), (0., 1.5), (-1., -1.), (1., 1.), (-1., 1.), (1., -1.)] { p.text(c + vec2(x, y), Align2::CENTER_CENTER, glyph(pc.role), pf(s), ed); }
+    p.text(c, Align2::CENTER_CENTER, glyph(pc.role), pf(s), fi);
+}
+fn storage() -> Option<web_sys::Storage> { web_sys::window()?.local_storage().ok()? }
+const KEY: &str = "chess_studio.cfg";
+
+struct App {
+    eng: Engine, pgn_tx: Sender<Vec<u8>>, pgn_rx: Receiver<Vec<u8>>, cfg: String,
+    gen: u64, ready: bool, loading: bool, thinking: bool, ename: String, err: String, note: String,
+    elo: i32, white: bool, mute: bool, hint: bool, flip: bool, sc: bool,
+    boards: Vec<Chess>, mv: Vec<Move>, sans: Vec<String>, eval: Option<(i32, Option<i32>)>, ebest: Option<String>,
+    sel: Option<Square>, drag: bool, promo: Option<(Square, Square)>, bar: f32, fen_dlg: Option<String>,
+    rev: bool, an: Vec<Option<An>>, cls: Vec<Option<usize>>, acc: Vec<Option<f64>>, ply: usize, arrow2: bool, prog: usize,
+    snd: Option<web_sys::AudioContext>,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext) -> Self {
+        cc.egui_ctx.set_theme(Theme::Dark);
+        let mut fo = FontDefinitions::default();
+        let mut v = fo.families[&FontFamily::Proportional].clone();
+        fo.font_data.insert("sym".into(), FontData::from_static(FONT));
+        v.insert(0, "sym".into());
+        fo.families.insert(FontFamily::Name("pc".into()), v);
+        cc.egui_ctx.set_fonts(fo);
+        let (pgn_tx, pgn_rx) = channel();
+        let s = storage().and_then(|x| x.get_item(KEY).ok()?).unwrap_or_default();
+        let v: Vec<&str> = s.split(',').collect();
+        let mut a = Self {
+            eng: Engine::new(cc.egui_ctx.clone()), pgn_tx, pgn_rx, cfg: s.clone(), gen: 0, ready: false, loading: false, thinking: false, ename: String::new(), err: String::new(), note: String::new(),
+            elo: v.first().and_then(|x| x.parse().ok()).unwrap_or(1500).clamp(1320, 3190), white: v.get(1) != Some(&"b"), mute: v.get(2) == Some(&"m"), hint: false, flip: false, sc: false,
+            boards: vec![], mv: vec![], sans: vec![], eval: None, ebest: None, sel: None, drag: false, promo: None, bar: 50., fen_dlg: None,
+            rev: false, an: vec![], cls: vec![], acc: vec![], ply: 0, arrow2: false, prog: 0, snd: web_sys::AudioContext::new().ok(),
+        };
+        a.new_game(Chess::default());
+        a.loading = true;
+        a
+    }
+    fn my(&self) -> Color { if self.white { Color::White } else { Color::Black } }
+    fn cur(&self) -> &Chess { if self.rev { &self.boards[self.ply] } else { self.boards.last().unwrap() } }
+    fn bump(&mut self) { self.gen += 1; self.eng.set_gen(self.gen); self.thinking = false }
+    fn play(&self, k: usize) {
+        let (false, Some(c)) = (self.mute, &self.snd) else { return };
+        let _ = c.resume(); // browsers start audio suspended until a user gesture
+        let data = synth(k);
+        let Ok(buf) = c.create_buffer(1, data.len() as u32, 44100.) else { return };
+        let _ = buf.copy_to_channel(&data, 0);
+        let Ok(src) = c.create_buffer_source() else { return };
+        src.set_buffer(Some(&buf));
+        let _ = src.connect_with_audio_node(&c.destination());
+        let _ = src.start();
+    }
+    fn kick(&mut self) {
+        if !self.ready || self.rev { return }
+        let f = fen(self.cur());
+        self.eng.send(Job::Eval(self.gen, f.clone()));
+        if !self.thinking && self.cur().turn() != self.my() && !self.cur().is_game_over() { self.thinking = true; self.eng.send(Job::Play(self.gen, f, self.elo)); }
+    }
+    fn new_game(&mut self, p: Chess) {
+        self.bump();
+        self.rev = false;
+        (self.boards, self.mv, self.sans, self.an, self.cls, self.acc) = (vec![p], vec![], vec![], vec![], vec![], vec![]);
+        (self.sel, self.promo, self.drag, self.eval, self.ebest, self.flip) = (None, None, false, None, None, !self.white);
+        self.err.clear(); self.note.clear();
+        self.kick();
+    }
+    fn load_fen(&mut self, s: &str) {
+        match Fen::from_ascii(s.trim().as_bytes()).ok().and_then(|f| f.into_position::<Chess>(CastlingMode::Standard).ok()) {
+            Some(p) => { self.white = p.turn() == Color::White; self.new_game(p); self.note = "FEN loaded".into(); }
+            None => self.err = "Invalid or illegal FEN".into(),
+        }
+    }
+    fn push_move(&mut self, m: Move) {
+        let p = self.cur().clone();
+        let Ok(n) = p.clone().play(&m) else { return };
+        self.sans.push(SanPlus::from_move(p.clone(), &m).to_string());
+        self.play(kind(&p, &m, &n));
+        self.boards.push(n);
+        self.mv.push(m);
+        (self.sel, self.thinking, self.ebest, self.sc) = (None, false, None, true);
+        self.kick();
+    }
+    fn try_move(&mut self, f: Square, t: Square) {
+        let ms: Vec<Move> = self.cur().legal_moves().iter().filter(|m| { let x = ft(m); x.0 == f && x.1 == t }).cloned().collect();
+        match ms.len() { 0 => {} 1 => self.push_move(ms[0].clone()), _ => self.promo = Some((f, t)) }
+    }
+    fn tg(&self, s: Square) -> Vec<Square> { self.cur().legal_moves().iter().map(ft).filter(|x| x.0 == s).map(|x| x.1).collect() }
+    fn own(&self, s: Square) -> bool { self.cur().board().color_at(s) == Some(self.my()) }
+    fn toggle_arrow(&mut self) { if self.rev { self.arrow2 = !self.arrow2 } else { self.hint = !self.hint } }
+
+    fn load_pgn(&mut self, d: &[u8]) {
+        struct V(Vec<Chess>, Vec<Move>);
+        impl Visitor for V {
+            type Result = ();
+            fn begin_variation(&mut self) -> Skip { Skip(true) }
+            fn san(&mut self, s: SanPlus) {
+                if let Ok(m) = s.san.to_move(self.0.last().unwrap()) { if let Ok(n) = self.0.last().unwrap().clone().play(&m) { self.0.push(n); self.1.push(m); } }
+            }
+            fn end_game(&mut self) {}
+        }
+        let mut v = V(vec![Chess::default()], vec![]);
+        let _ = BufferedReader::new_cursor(d).read_game(&mut v);
+        if v.1.is_empty() { self.err = "No playable game found in PGN".into(); return }
+        self.bump();
+        self.sans = (0..v.1.len()).map(|i| SanPlus::from_move(v.0[i].clone(), &v.1[i]).to_string()).collect();
+        (self.boards, self.mv, self.rev, self.ply, self.flip, self.sel, self.promo, self.sc) = (v.0, v.1, true, 0, false, None, None, true);
+        (self.an, self.cls, self.acc, self.prog) = (vec![None; self.boards.len()], vec![None; self.mv.len()], vec![None; self.mv.len()], 0);
+        self.err.clear();
+        self.review();
+    }
+    fn review(&mut self) {
+        if !self.ready { self.err = "Analysis starts once Stockfish is loaded".into(); return }
+        self.prog = 0;
+        self.eng.send(Job::Review(self.gen, self.boards.iter().map(fen).collect()));
+    }
+    fn classify(&mut self, i: usize) {
+        let (Some(a), Some(b)) = (self.an[i].clone(), self.an[i + 1].clone()) else { return };
+        let (bd, m) = (&self.boards[i], &self.mv[i]);
+        let sg = if bd.turn() == Color::White { 1. } else { -1. };
+        let (bf, af) = (wp(a.cp as f64 * sg), wp(b.cp as f64 * sg));
+        let best = a.best.as_deref() == Some(us(m).as_str());
+        let loss = if best { 0. } else { (bf - af).max(0.) };
+        let c = if loss <= 5. && bf < 80. && af >= 45. && sac(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1)) { Some(0) }
+            else if loss >= 20. { Some(5) } else if loss >= 10. { Some(4) } else if loss > 5. { Some(3) }
+            else if best && a.cp2.map_or(false, |c2| bf < 90. && bf - wp(c2 as f64 * sg) >= 12.) { Some(1) }
+            else if best { Some(2) } else { None };
+        (self.acc[i], self.cls[i]) = (Some(macc(loss)), c);
+    }
+    fn accu(&self, c: Color) -> Option<f64> {
+        let v: Vec<f64> = (0..self.acc.len()).filter(|&i| self.boards[i].turn() == c).filter_map(|i| self.acc[i]).collect();
+        (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
+    }
+    fn set_ply(&mut self, n: usize) {
+        let n = n.min(self.mv.len());
+        if n != self.ply { self.ply = n; self.sc = true; if n > 0 { self.play(kind(&self.boards[n - 1], &self.mv[n - 1], &self.boards[n])) } }
+    }
+    fn best_san(&self, i: usize) -> String {
+        self.an[i].as_ref().and_then(|a| a.best.as_ref()).and_then(|u| Uci::from_str(u).ok()).and_then(|u| u.to_move(&self.boards[i]).ok())
+            .map_or(String::new(), |m| SanPlus::from_move(self.boards[i].clone(), &m).to_string())
+    }
+    fn poll(&mut self) {
+        if let Ok(d) = self.pgn_rx.try_recv() { self.load_pgn(&d) }
+        for e in self.eng.poll() {
+            match e {
+                Ev::Ready(n) => { (self.ready, self.loading, self.ename) = (true, false, n); if self.rev && self.prog < self.boards.len() { self.review() } else { self.kick() } }
+                Ev::Err(s) => (self.err, self.loading, self.thinking, self.ready) = (s, false, false, false),
+                Ev::Eval(g, a) if g == self.gen && !self.rev => (self.eval, self.ebest) = (Some((a.cp, a.mate)), a.best),
+                Ev::Move(g, m) if g == self.gen && !self.rev => {
+                    self.thinking = false;
+                    if let Some(m) = Uci::from_str(&m).ok().and_then(|u| u.to_move(self.cur()).ok()) { self.push_move(m) }
+                }
+                Ev::An(g, i, a) if g == self.gen && self.rev => { self.an[i] = Some(a); self.prog = i + 1; if i > 0 { self.classify(i - 1) } }
+                _ => {}
+            }
+        }
+    }
+    fn ev(&self) -> Option<(i32, Option<i32>)> { if self.rev { self.an[self.ply].as_ref().map(|a| (a.cp, a.mate)) } else { self.eval } }
+    fn status(&self) -> String {
+        let p = self.cur();
+        let s = if self.rev { format!("Review - move {}/{}", self.ply, self.mv.len()) }
+            else if p.is_checkmate() { format!("Checkmate - {} wins", if p.turn() == Color::White { "Black" } else { "White" }) }
+            else if p.is_game_over() { "Draw".into() }
+            else if !self.ready { if self.loading { "Loading Stockfish...".into() } else { "Engine unavailable - reload the page".into() } }
+            else if self.thinking { "Stockfish is thinking...".into() }
+            else if p.turn() == self.my() { "Your move".into() } else { "Waiting for Stockfish...".into() };
+        match self.ev() { Some((c, m)) => format!("{s}   [{}]", etext(c, m)), None => s }
+    }
+    fn caps_row(&self, ui: &mut Ui, c: Color) {
+        let (b, o) = (self.cur().board(), !c);
+        ui.horizontal(|ui| {
+            ui.add_space(34.);
+            let t: String = caps(b, o).into_iter().map(glyph).collect();
+            ui.label(RichText::new(t).font(pf(20.)).color(Color32::from_gray(if o == Color::White { 235 } else { 120 })));
+            let d = mat(b, c) - mat(b, o);
+            if d > 0 { ui.label(format!("+{d}")); }
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.poll();
+        let cfg = format!("{},{},{}", self.elo, if self.white { "w" } else { "b" }, if self.mute { "m" } else { "u" });
+        if cfg != self.cfg { if let Some(x) = storage() { let _ = x.set_item(KEY, &cfg); } self.cfg = cfg; }
+        if !ctx.wants_keyboard_input() {
+            let k = ctx.input(|i| [Key::F, Key::M, Key::H, Key::Escape, Key::ArrowLeft, Key::ArrowRight, Key::Home, Key::End].map(|k| i.key_pressed(k)));
+            if k[0] { self.flip = !self.flip }
+            if k[1] { self.mute = !self.mute }
+            if k[2] { self.toggle_arrow() }
+            if k[3] { (self.sel, self.promo, self.drag) = (None, None, false) }
+            if self.rev {
+                if k[4] && self.ply > 0 { self.set_ply(self.ply - 1) }
+                if k[5] { self.set_ply(self.ply + 1) }
+                if k[6] { self.set_ply(0) }
+                if k[7] { self.set_ply(self.mv.len()) }
+            }
+        }
+        TopBottomPanel::bottom("b").show(ctx, |ui| {
+            if !self.err.is_empty() { ui.colored_label(Color32::from_rgb(230, 100, 90), &self.err); } else { ui.colored_label(Color32::from_rgb(150, 210, 120), &self.note); }
+        });
+        SidePanel::right("p").exact_width(290.).show(ctx, |ui| {
+            ui.heading("Chess Studio");
+            ui.label(RichText::new(if self.ready { self.ename.as_str() } else if self.loading { "Loading engine…" } else { "No engine" }).weak());
+            ui.add(Slider::new(&mut self.elo, 1320..=3190).text("ELO"));
+            ui.horizontal(|ui| {
+                if ui.selectable_label(self.white, "Play White").clicked() { self.white = true; self.new_game(Chess::default()) }
+                if ui.selectable_label(!self.white, "Play Black").clicked() { self.white = false; self.new_game(Chess::default()) }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("New Game").clicked() { self.new_game(Chess::default()) }
+                if ui.button("Flip Board (F)").clicked() { self.flip = !self.flip }
+            });
+            if ui.button("Load PGN & Analyze…").clicked() {
+                let (tx, ctx) = (self.pgn_tx.clone(), ui.ctx().clone());
+                wasm_bindgen_futures::spawn_local(async move {
+                    if let Some(f) = rfd::AsyncFileDialog::new().add_filter("PGN", &["pgn"]).pick_file().await { let _ = tx.send(f.read().await); ctx.request_repaint(); }
+                });
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Copy FEN").clicked() { let f = fen(self.cur()); ui.ctx().copy_text(f); self.note = "FEN copied to clipboard".into(); }
+                if ui.button("Load FEN…").clicked() { self.fen_dlg = Some(fen(self.cur())) }
+            });
+            ui.horizontal(|ui| {
+                if ui.selectable_label(!self.mute, if self.mute { "Sound: Off (M)" } else { "Sound: On (M)" }).clicked() { self.mute = !self.mute }
+                let l = if self.rev { if self.arrow2 { "Arrow: vs played" } else { "Arrow: position" } } else if self.hint { "Hint: On (H)" } else { "Hint: Off (H)" };
+                if ui.selectable_label(self.hint && !self.rev, l).clicked() { self.toggle_arrow() }
+            });
+            ui.separator();
+            if self.rev {
+                let n = self.boards.len();
+                if self.prog < n { ui.add(ProgressBar::new(self.prog as f32 / n as f32).text(format!("Analyzing {}/{}", self.prog, n))); } else { ui.label("Analysis complete"); }
+                if self.ply > 0 {
+                    let i = self.ply - 1;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{}{} {}", self.boards[i].fullmoves(), if self.boards[i].turn() == Color::White { "." } else { "..." }, self.sans[i])).size(15.));
+                        if let Some(&Some(c)) = self.cls.get(i) { ui.colored_label(CLS[c].1, format!("{}  {}", CLS[c].0, CLS[c].2)); }
+                    });
+                    if let Some(&Some(c)) = self.cls.get(i) {
+                        if c >= 3 && self.an[i].as_ref().and_then(|a| a.best.as_deref()) != Some(us(&self.mv[i]).as_str()) { ui.colored_label(Color32::from_rgb(150, 210, 120), format!("Best was: {}", self.best_san(i))); }
+                    }
+                }
+                for (w, l) in [(Color::White, "W"), (Color::Black, "B")] {
+                    ui.horizontal(|ui| {
+                        ui.label(l);
+                        for (k, c) in CLS.iter().enumerate() { ui.colored_label(c.1, format!("{} {}", c.0, (0..self.cls.len()).filter(|&i| self.cls[i] == Some(k) && self.boards[i].turn() == w).count())); }
+                    });
+                }
+                let f = |c| self.accu(c).map_or("-".to_string(), |a| format!("{a:.1}%"));
+                ui.label(format!("Accuracy   White {}   Black {}", f(Color::White), f(Color::Black)));
+            } else {
+                ui.label(format!("You play {}", if self.white { "White" } else { "Black" }));
+                ui.weak("Drag or click a piece");
+            }
+            ui.separator();
+            let (n, off) = (self.mv.len(), if self.boards[0].turn() == Color::White { 0 } else { 1 });
+            let cur = if self.rev { self.ply as isize - 1 } else { n as isize - 1 };
+            let start = self.boards[0].fullmoves().get() as usize;
+            let mut goto = None;
+            ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                for r in 0..(n + off + 1) / 2 {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{}.", start + r));
+                        for c in 0..2 {
+                            let k = (r * 2 + c) as isize - off as isize;
+                            if k < 0 { ui.add_space(60.); continue }
+                            if k >= n as isize { continue }
+                            let k = k as usize;
+                            let rs = ui.selectable_label(k as isize == cur, &self.sans[k]);
+                            if let Some(&Some(ci)) = self.cls.get(k) { ui.colored_label(CLS[ci].1, CLS[ci].0); }
+                            if self.rev && rs.clicked() { goto = Some(k + 1) }
+                            if self.sc && k as isize == cur { rs.scroll_to_me(None) }
+                        }
+                    });
+                }
+            });
+            self.sc = false;
+            if let Some(p) = goto { self.set_ply(p) }
+        });
+        CentralPanel::default().show(ctx, |ui| {
+            let a = ui.available_size();
+            let sq = ((a.x - 50.).min(a.y - 100.) / 8.).floor().max(20.);
+            ui.label(RichText::new(self.status()).size(16.));
+            self.caps_row(ui, if self.flip { Color::White } else { Color::Black });
+            ui.horizontal(|ui| {
+                let (bar, _) = ui.allocate_exact_size(vec2(26., 8. * sq), Sense::hover());
+                let (r, resp) = ui.allocate_exact_size(vec2(8. * sq, 8. * sq), Sense::click_and_drag());
+                let tgt = self.ev().map_or(50., |(c, _)| wp(c as f64) as f32);
+                self.bar += (tgt - self.bar) * 0.15;
+                if (tgt - self.bar).abs() > 0.1 { ctx.request_repaint() }
+                let p = ui.painter();
+                p.rect_filled(bar, 0., Color32::from_gray(60));
+                let wh = bar.height() * self.bar / 100.;
+                p.rect_filled(if self.flip { Rect::from_min_size(bar.min, vec2(26., wh)) } else { Rect::from_min_size(pos2(bar.min.x, bar.max.y - wh), vec2(26., wh)) }, 0., Color32::from_gray(235));
+                // geometry
+                let flip = self.flip;
+                let cell = move |s: Square| { let (f, k) = (u32::from(s) % 8, u32::from(s) / 8); if flip { (7 - f, k) } else { (f, 7 - k) } };
+                let xy = move |s: Square| { let (c, w) = cell(s); r.min + vec2(c as f32 * sq, w as f32 * sq) };
+                let cen = move |s: Square| xy(s) + vec2(sq / 2., sq / 2.);
+                let sqat = move |q: Pos2| -> Option<Square> {
+                    if !r.contains(q) { return None }
+                    let (c, w) = ((((q.x - r.min.x) / sq) as u32).min(7), (((q.y - r.min.y) / sq) as u32).min(7));
+                    let (f, k) = if flip { (7 - c, w) } else { (c, 7 - w) };
+                    Some(Square::new(k * 8 + f))
+                };
+                // input
+                let can = !self.rev && self.cur().turn() == self.my() && !self.thinking && !self.cur().is_game_over() && self.promo.is_none();
+                let q = resp.interact_pointer_pos().and_then(sqat);
+                if can {
+                    if resp.drag_started() { if let Some(q) = q { if self.own(q) { self.sel = Some(q); self.drag = true } } }
+                    if resp.drag_stopped() {
+                        if let (true, Some(s), Some(q)) = (self.drag, self.sel, q) { if q != s { self.try_move(s, q); self.sel = None } }
+                        self.drag = false;
+                    }
+                    if resp.clicked() {
+                        if let Some(q) = q {
+                            match self.sel { Some(s) if self.tg(s).contains(&q) => self.try_move(s, q), _ => self.sel = if self.own(q) { Some(q) } else { None } }
+                        }
+                    }
+                }
+                // draw board
+                let pos = self.cur().clone();
+                let last = { let n = if self.rev { self.ply } else { self.mv.len() }; n.checked_sub(1).map(|i| { let x = ft(&self.mv[i]); (x.0, x.1) }) };
+                let chk = if pos.is_check() { pos.board().king_of(pos.turn()) } else { None };
+                let hide = if self.drag { self.sel } else { None };
+                let p = ui.painter_at(r);
+                for i in 0..64u32 {
+                    let s = Square::new(i);
+                    let (f, k) = (i % 8, i / 8);
+                    let rc = Rect::from_min_size(xy(s), vec2(sq, sq));
+                    p.rect_filled(rc, 0., if (f + k) % 2 == 1 { LIGHT } else { DARK });
+                    if last.map_or(false, |(a, b)| s == a || s == b) { p.rect_filled(rc, 0., Color32::from_rgba_unmultiplied(255, 235, 60, 95)); }
+                    if Some(s) == self.sel && !self.rev { p.rect_filled(rc, 0., Color32::from_rgba_unmultiplied(40, 200, 40, 110)); }
+                    if Some(s) == chk { p.rect_filled(rc, 0., Color32::from_rgba_unmultiplied(255, 30, 30, 140)); }
+                    let (c, w) = cell(s);
+                    let lc = if (f + k) % 2 == 1 { DARK } else { LIGHT };
+                    if w == 7 { p.text(rc.right_bottom() - vec2(3., 2.), Align2::RIGHT_BOTTOM, (b'a' + f as u8) as char, FontId::proportional(12.), lc); }
+                    if c == 0 { p.text(rc.left_top() + vec2(3., 2.), Align2::LEFT_TOP, k + 1, FontId::proportional(12.), lc); }
+                    if let Some(pc) = pos.board().piece_at(s) { if Some(s) != hide { piece(&p, rc.center() + vec2(0., 2.), sq * 0.78, pc) } }
+                }
+                if let (false, Some(s)) = (self.rev, self.sel) {
+                    for t in self.tg(s) {
+                        if pos.board().piece_at(t).is_some() { p.circle_stroke(cen(t), sq / 2. - 3., Stroke::new(6f32, Color32::from_black_alpha(70))); } else { p.circle_filled(cen(t), sq / 6., Color32::from_black_alpha(70)); }
+                    }
+                }
+                let arrow = if self.rev {
+                    (if self.arrow2 { self.ply.checked_sub(1).and_then(|i| self.an[i].as_ref()) } else { self.an[self.ply].as_ref() }).and_then(|a| a.best.clone())
+                } else if self.hint && pos.turn() == self.my() && self.promo.is_none() { self.ebest.clone() } else { None };
+                if let Some(u) = arrow.filter(|u| u.len() >= 4) {
+                    if let (Ok(a), Ok(b)) = (Square::from_ascii(&u.as_bytes()[0..2]), Square::from_ascii(&u.as_bytes()[2..4])) { p.arrow(cen(a), cen(b) - cen(a), Stroke::new(sq / 7., Color32::from_rgba_unmultiplied(110, 190, 80, 190))); }
+                }
+                if self.rev && self.ply > 0 {
+                    if let Some(Some(c)) = self.cls.get(self.ply - 1) {
+                        let ctr = xy(ft(&self.mv[self.ply - 1]).1) + vec2(sq - 13., 13.);
+                        p.circle_filled(ctr, 12., Color32::WHITE);
+                        p.circle_filled(ctr, 10., CLS[*c].1);
+                        p.text(ctr, Align2::CENTER_CENTER, CLS[*c].0, FontId::proportional(14.), Color32::WHITE);
+                    }
+                }
+                if let (true, Some(s), Some(q)) = (self.drag, self.sel, ctx.pointer_latest_pos()) {
+                    if let Some(pc) = pos.board().piece_at(s) { piece(&ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("drag"))), q, sq * 0.78, pc) }
+                }
+            });
+            self.caps_row(ui, if self.flip { Color::Black } else { Color::White });
+        });
+        if let Some((f, t)) = self.promo {
+            let mut pick = None;
+            Window::new("Promote to").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0., 0.]).show(ctx, |ui| {
+                ui.horizontal(|ui| { for r in [Role::Queen, Role::Rook, Role::Bishop, Role::Knight] { if ui.button(RichText::new(glyph(r).to_string()).font(pf(40.))).clicked() { pick = Some(r) } } });
+            });
+            if let Some(r) = pick {
+                self.promo = None;
+                if let Some(m) = self.cur().legal_moves().iter().find(|m| ft(m) == (f, t, Some(r))).cloned() { self.push_move(m) }
+            }
+        }
+        if let Some(mut s) = self.fen_dlg.take() {
+            let (mut open, mut go) = (true, false);
+            Window::new("Load FEN").open(&mut open).collapsible(false).show(ctx, |ui| {
+                ui.add(TextEdit::singleline(&mut s).desired_width(420.));
+                go = ui.button("Load").clicked();
+            });
+            if go { self.load_fen(&s) } else if open { self.fen_dlg = Some(s) }
+        }
+    }
+}
+
+fn main() {
+    wasm_bindgen_futures::spawn_local(async {
+        let canvas = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id("app"))
+            .and_then(|e| e.dyn_into::<web_sys::HtmlCanvasElement>().ok()).expect("no #app canvas");
+        eframe::WebRunner::new().start(canvas, Default::default(), Box::new(|cc| Ok(Box::new(App::new(cc))))).await.expect("cannot start");
+    });
+}
