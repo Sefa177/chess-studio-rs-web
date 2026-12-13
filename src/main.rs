@@ -62,6 +62,34 @@ fn synth(k: usize) -> Vec<f32> {
     b
 }
 
+// ---------- games ----------
+const IMMORTAL_PGN: &[u8] = include_bytes!("immortal.pgn");
+// Pre-computed Stockfish 19 analysis, one line per position: "cp mate best cp2" (White's view, "-" = none).
+const IMMORTAL_EVAL: &str = include_str!("immortal.eval");
+
+fn immortal_eval() -> Vec<An> {
+    IMMORTAL_EVAL.lines().map(|l| {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        An { cp: w[0].parse().unwrap(), mate: w[1].parse().ok(), best: (w[2] != "-").then(|| w[2].into()), cp2: w[3].parse().ok() }
+    }).collect()
+}
+
+/// Main line of the first game; empty move list if nothing is playable.
+fn read_pgn(d: &[u8]) -> (Vec<Chess>, Vec<Move>) {
+    struct V(Vec<Chess>, Vec<Move>);
+    impl Visitor for V {
+        type Result = ();
+        fn begin_variation(&mut self) -> Skip { Skip(true) }
+        fn san(&mut self, s: SanPlus) {
+            if let Ok(m) = s.san.to_move(self.0.last().unwrap()) { if let Ok(n) = self.0.last().unwrap().clone().play(&m) { self.0.push(n); self.1.push(m); } }
+        }
+        fn end_game(&mut self) {}
+    }
+    let mut v = V(vec![Chess::default()], vec![]);
+    let _ = BufferedReader::new_cursor(d).read_game(&mut v);
+    (v.0, v.1)
+}
+
 // ---------- UI ----------
 fn glyph(r: Role) -> char { match r { Role::King => '♚', Role::Queen => '♛', Role::Rook => '♜', Role::Bishop => '♝', Role::Knight => '♞', Role::Pawn => '♟' } }
 fn pf(s: f32) -> FontId { FontId::new(s, FontFamily::Name("pc".into())) }
@@ -173,24 +201,25 @@ impl App {
     fn toggle_arrow(&mut self) { if self.rev { self.arrow2 = !self.arrow2 } else { self.hint = !self.hint } }
 
     fn load_pgn(&mut self, d: &[u8]) {
-        struct V(Vec<Chess>, Vec<Move>);
-        impl Visitor for V {
-            type Result = ();
-            fn begin_variation(&mut self) -> Skip { Skip(true) }
-            fn san(&mut self, s: SanPlus) {
-                if let Ok(m) = s.san.to_move(self.0.last().unwrap()) { if let Ok(n) = self.0.last().unwrap().clone().play(&m) { self.0.push(n); self.1.push(m); } }
-            }
-            fn end_game(&mut self) {}
-        }
-        let mut v = V(vec![Chess::default()], vec![]);
-        let _ = BufferedReader::new_cursor(d).read_game(&mut v);
-        if v.1.is_empty() { self.err = "No playable game found in PGN".into(); return }
+        if self.open_pgn(d) { self.review() }
+    }
+    /// Puts the game on the board in review mode, without analysis.
+    fn open_pgn(&mut self, d: &[u8]) -> bool {
+        let (boards, mv) = read_pgn(d);
+        if mv.is_empty() { self.err = "No playable game found in PGN".into(); return false }
         self.bump();
-        self.sans = (0..v.1.len()).map(|i| SanPlus::from_move(v.0[i].clone(), &v.1[i]).to_string()).collect();
-        (self.boards, self.mv, self.rev, self.ply, self.flip, self.sel, self.promo, self.sc) = (v.0, v.1, true, 0, false, None, None, true);
+        self.sans = (0..mv.len()).map(|i| SanPlus::from_move(boards[i].clone(), &mv[i]).to_string()).collect();
+        (self.boards, self.mv, self.rev, self.ply, self.flip, self.sel, self.promo, self.sc) = (boards, mv, true, 0, false, None, None, true);
         (self.an, self.cls, self.acc, self.prog) = (vec![None; self.boards.len()], vec![None; self.mv.len()], vec![None; self.mv.len()], 0);
-        self.err.clear();
-        self.review();
+        self.err.clear(); self.note.clear();
+        true
+    }
+    fn load_immortal(&mut self) {
+        if !self.open_pgn(IMMORTAL_PGN) { return }
+        self.an = immortal_eval().into_iter().map(Some).collect();
+        for i in 0..self.mv.len() { self.classify(i) }
+        self.prog = self.boards.len();
+        self.note = "SefaBurnaz1082 vs Azami - 1-0".into();
     }
     fn review(&mut self) {
         if !self.ready { self.err = "Analysis starts once Stockfish is loaded".into(); return }
@@ -301,6 +330,7 @@ impl eframe::App for App {
                     if let Some(f) = rfd::AsyncFileDialog::new().add_filter("PGN", &["pgn"]).pick_file().await { let _ = tx.send(f.read().await); ctx.request_repaint(); }
                 });
             }
+            if ui.button(RichText::new("★ Sefanın ölümsüz maçını incele").color(Color32::from_rgb(240, 205, 70))).clicked() { self.load_immortal() }
             ui.horizontal(|ui| {
                 if ui.button("Copy FEN").clicked() { let f = fen(self.cur()); ui.ctx().copy_text(f); self.note = "FEN copied to clipboard".into(); }
                 if ui.button("Load FEN…").clicked() { self.fen_dlg = Some(fen(self.cur())) }
@@ -476,4 +506,19 @@ fn main() {
             .and_then(|e| e.dyn_into::<web_sys::HtmlCanvasElement>().ok()).expect("no #app canvas");
         eframe::WebRunner::new().start(canvas, Default::default(), Box::new(|cc| Ok(Box::new(App::new(cc))))).await.expect("cannot start");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn immortal_game_matches_its_analysis() {
+        let (boards, mv) = read_pgn(IMMORTAL_PGN);
+        let an = immortal_eval();
+        assert_eq!((mv.len(), boards.len(), an.len()), (91, 92, 92));
+        assert!(boards[91].is_checkmate());
+        for (p, a) in boards.iter().zip(&an) {
+            if let Some(b) = &a.best { assert!(Uci::from_str(b).unwrap().to_move(p).is_ok()) }
+        }
+    }
 }
