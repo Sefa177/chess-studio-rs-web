@@ -233,7 +233,7 @@ impl App {
         let (bf, af) = (wp(a.cp as f64 * sg), wp(b.cp as f64 * sg));
         let best = a.best.as_deref() == Some(us(m).as_str());
         let loss = if best { 0. } else { (bf - af).max(0.) };
-        let c = if loss <= 5. && bf < 80. && af >= 45. && sac(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1)) { Some(0) }
+        let c = if loss <= 5. && af >= 45. && sac(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1)) { Some(0) }
             else if loss >= 20. { Some(5) } else if loss >= 10. { Some(4) } else if loss > 5. { Some(3) }
             else if best && a.cp2.map_or(false, |c2| bf < 90. && bf - wp(c2 as f64 * sg) >= 12.) { Some(1) }
             else if best { Some(2) } else { None };
