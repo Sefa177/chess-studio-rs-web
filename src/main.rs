@@ -1,7 +1,7 @@
 mod engine;
 use engine::{An, Engine, Ev, Job};
 use eframe::egui::*;
-use pgn_reader::{BufferedReader, Skip, Visitor};
+use pgn_reader::{BufferedReader, RawHeader, Skip, Visitor};
 use shakmaty::{fen::Fen, san::SanPlus, uci::UciMove as Uci, Board, CastlingMode, Chess, Color, EnPassantMode, Move, Piece, Position, Role, Square};
 use std::{str::FromStr, sync::mpsc::{channel, Receiver, Sender}};
 use wasm_bindgen::JsCast;
@@ -73,17 +73,22 @@ fn immortal_eval() -> Vec<An> {
 
 /// Main line of the first game; empty move list if nothing is playable.
 fn read_pgn(d: &[u8]) -> (Vec<Chess>, Vec<Move>) {
-    struct V(Vec<Chess>, Vec<Move>);
+    struct V(Vec<Chess>, Vec<Move>, bool); // positions, moves, bad FEN
     impl Visitor for V {
         type Result = ();
+        fn header(&mut self, key: &[u8], value: RawHeader<'_>) {
+            if key != b"FEN" { return }
+            match Fen::from_ascii(&value.decode()).ok().and_then(|f| f.into_position(CastlingMode::Standard).ok()) { Some(p) => self.0[0] = p, None => self.2 = true }
+        }
         fn begin_variation(&mut self) -> Skip { Skip(true) }
         fn san(&mut self, s: SanPlus) {
             if let Ok(m) = s.san.to_move(self.0.last().unwrap()) { if let Ok(n) = self.0.last().unwrap().clone().play(&m) { self.0.push(n); self.1.push(m); } }
         }
         fn end_game(&mut self) {}
     }
-    let mut v = V(vec![Chess::default()], vec![]);
+    let mut v = V(vec![Chess::default()], vec![], false);
     let _ = BufferedReader::new_cursor(d).read_game(&mut v);
+    if v.2 { v.1.clear() } // never replay a custom game from the normal setup
     (v.0, v.1)
 }
 
@@ -559,6 +564,15 @@ mod tests {
         assert!(pgn.contains("[BlackElo \"2600\"]") && pgn.ends_with("46. Qeh5# 1-0\n"));
         assert_eq!(read_pgn(pgn.as_bytes()).1, mv);
         assert!(to_pgn(&boards[1], &sans[1..3], "*", true, 1500, "?").ends_with("1... c5 2. Nc3 *\n"));
+    }
+    #[test]
+    fn pgn_with_fen_starts_from_that_position() {
+        let start = "4k3/8/8/8/8/8/4P3/4K3 b - - 0 7";
+        let p: Chess = Fen::from_ascii(start.as_bytes()).unwrap().into_position(CastlingMode::Standard).unwrap();
+        let pgn = to_pgn(&p, &["Kd7".into(), "e4".into()], "*", true, 1500, "?");
+        let (boards, mv) = read_pgn(pgn.as_bytes());
+        assert_eq!((fen(&boards[0]), mv.len()), (start.to_string(), 2));
+        assert!(read_pgn(b"[FEN \"bozuk\"]\n\n1. e4 *").1.is_empty());
     }
     #[test]
     fn immortal_game_matches_its_analysis() {
