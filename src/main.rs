@@ -19,6 +19,8 @@ fn mat(b: &Board, c: Color) -> i32 { Role::ALL.iter().map(|&r| if r == Role::Kin
 fn caps(b: &Board, c: Color) -> Vec<Role> { let mut v = vec![]; for (r, n) in [(Role::Queen, 1), (Role::Rook, 2), (Role::Bishop, 2), (Role::Knight, 2), (Role::Pawn, 8)] { for _ in (b.by_color(c) & b.by_role(r)).count()..n { v.push(r) } } v }
 fn ft(m: &Move) -> (Square, Square, Option<Role>) { match m.to_uci(CastlingMode::Standard) { Uci::Normal { from, to, promotion } => (from, to, promotion), _ => unreachable!() } }
 fn us(m: &Move) -> String { m.to_uci(CastlingMode::Standard).to_string() }
+/// Repetition key: board, turn, castling, en passant.
+fn key(p: &Chess) -> String { fen(p).rsplitn(3, ' ').last().map(String::from).unwrap_or_default() }
 fn fen(p: &Chess) -> String { Fen::from_position(p.clone(), EnPassantMode::Legal).to_string() }
 fn etext(cp: i32, m: Option<i32>) -> String { match m { Some(0) => "#".into(), Some(m) => format!("{}M{}", if m < 0 { "-" } else { "" }, m.abs()), None => format!("{:+.1}", cp as f32 / 100.) } }
 fn kind(a: &Chess, m: &Move, b: &Chess) -> usize { let _ = a; if b.is_game_over() { 4 } else if b.is_check() { 2 } else if m.is_castle() { 3 } else if m.is_capture() { 1 } else { 0 } }
@@ -95,10 +97,12 @@ fn read_pgn(d: &[u8]) -> (Vec<Chess>, Vec<Move>) {
 /// Today (local) as PGN "YYYY.MM.DD".
 fn today() -> String { let d = js_sys::Date::new_0(); format!("{}.{:02}.{:02}", d.get_full_year(), d.get_month() + 1, d.get_date()) }
 
-fn to_pgn(start: &Chess, sans: &[String], result: &str, player_white: bool, elo: i32, date: &str) -> String {
-    let (w, b) = if player_white { ("Player", "Stockfish") } else { ("Stockfish", "Player") };
-    let elo_tag = if player_white { "BlackElo" } else { "WhiteElo" };
-    let mut s = format!("[Event \"Play vs Stockfish\"]\n[Site \"Chess Studio\"]\n[Date \"{date}\"]\n[Round \"-\"]\n[White \"{w}\"]\n[Black \"{b}\"]\n[Result \"{result}\"]\n[{elo_tag} \"{elo}\"]\n");
+/// `elo`: White's and Black's engine strength; `None` = human.
+fn to_pgn(start: &Chess, sans: &[String], result: &str, elo: [Option<i32>; 2], date: &str) -> String {
+    let [w, b] = elo.map(|e| if e.is_some() { "Stockfish" } else { "Player" });
+    let ev = if elo.iter().all(Option::is_some) { "Stockfish Duel" } else { "Play vs Stockfish" };
+    let mut s = format!("[Event \"{ev}\"]\n[Site \"Chess Studio\"]\n[Date \"{date}\"]\n[Round \"-\"]\n[White \"{w}\"]\n[Black \"{b}\"]\n[Result \"{result}\"]\n");
+    for (tag, e) in [("WhiteElo", elo[0]), ("BlackElo", elo[1])] { if let Some(e) = e { s += &format!("[{tag} \"{e}\"]\n"); } }
     if *start != Chess::default() { s += &format!("[SetUp \"1\"]\n[FEN \"{}\"]\n", fen(start)); }
     s += "\n";
     let (mut n, mut white) = (start.fullmoves().get(), start.turn() == Color::White);
@@ -125,7 +129,7 @@ const KEY: &str = "chess_studio.cfg";
 struct App {
     eng: Engine, pgn_tx: Sender<Vec<u8>>, pgn_rx: Receiver<Vec<u8>>, cfg: String,
     gen: u64, ready: bool, loading: bool, thinking: bool, ename: String, err: String, note: String,
-    elo: i32, white: bool, mute: bool, hint: bool, flip: bool, sc: bool,
+    elo: i32, elo_b: i32, duel: bool, draw: bool, white: bool, mute: bool, hint: bool, flip: bool, sc: bool,
     boards: Vec<Chess>, mv: Vec<Move>, sans: Vec<String>, eval: Option<(i32, Option<i32>)>, ebest: Option<String>,
     sel: Option<Square>, drag: bool, promo: Option<(Square, Square)>, bar: f32, fen_dlg: Option<String>,
     rev: bool, an: Vec<Option<An>>, cls: Vec<Option<usize>>, acc: Vec<Option<f64>>, ply: usize, arrow2: bool, prog: usize, resigned: bool, game_pgn: String, light: bool,
@@ -149,7 +153,7 @@ impl App {
         let mut a = Self {
             light,
             eng: Engine::new(cc.egui_ctx.clone()), pgn_tx, pgn_rx, cfg: s.clone(), gen: 0, ready: false, loading: false, thinking: false, ename: String::new(), err: String::new(), note: String::new(),
-            elo: v.first().and_then(|x| x.parse().ok()).unwrap_or(1500).clamp(1320, 3190), white: v.get(1) != Some(&"b"), mute: v.get(2) == Some(&"m"), hint: false, flip: false, sc: false,
+            elo: v.first().and_then(|x| x.parse().ok()).unwrap_or(1500).clamp(1320, 3190), elo_b: 3100, duel: false, draw: false, white: v.get(1) != Some(&"b"), mute: v.get(2) == Some(&"m"), hint: false, flip: false, sc: false,
             boards: vec![], mv: vec![], sans: vec![], eval: None, ebest: None, sel: None, drag: false, promo: None, bar: 50., fen_dlg: None,
             rev: false, an: vec![], cls: vec![], acc: vec![], ply: 0, arrow2: false, prog: 0, resigned: false, game_pgn: String::new(), snd: web_sys::AudioContext::new().ok(),
         };
@@ -158,6 +162,8 @@ impl App {
         a
     }
     fn my(&self) -> Color { if self.white { Color::White } else { Color::Black } }
+    fn elo_now(&self) -> i32 { if self.duel && self.cur().turn() == Color::Black { self.elo_b } else { self.elo } }
+    fn over(&self) -> bool { self.boards.last().unwrap().is_game_over() || self.draw }
     fn cur(&self) -> &Chess { if self.rev { &self.boards[self.ply] } else { self.boards.last().unwrap() } }
     fn bump(&mut self) { self.gen += 1; self.eng.set_gen(self.gen); self.thinking = false }
     fn play(&self, k: usize) {
@@ -175,18 +181,18 @@ impl App {
         if !self.ready || self.rev || self.resigned { return }
         let f = fen(self.cur());
         self.eng.send(Job::Eval(self.gen, f.clone()));
-        if !self.thinking && self.cur().turn() != self.my() && !self.cur().is_game_over() { self.thinking = true; self.eng.send(Job::Play(self.gen, f, self.elo)); }
+        if !self.thinking && (self.duel || self.cur().turn() != self.my()) && !self.over() { self.thinking = true; self.eng.send(Job::Play(self.gen, f, self.elo_now())); }
     }
     fn new_game(&mut self, p: Chess) {
         self.bump();
         self.rev = false;
         (self.boards, self.mv, self.sans, self.an, self.cls, self.acc) = (vec![p], vec![], vec![], vec![], vec![], vec![]);
         (self.sel, self.promo, self.drag, self.eval, self.ebest, self.flip) = (None, None, false, None, None, !self.white);
-        (self.resigned, self.err, self.note) = (false, String::new(), String::new());
+        (self.resigned, self.draw, self.err, self.note) = (false, false, String::new(), String::new());
         self.game_pgn.clear();
         self.kick();
     }
-    fn ended(&self) -> bool { !self.rev && (self.resigned || self.boards.last().unwrap().is_game_over()) }
+    fn ended(&self) -> bool { !self.rev && (self.resigned || self.over()) }
     fn resign(&mut self) {
         if self.rev || self.ended() { return }
         self.bump();
@@ -200,7 +206,8 @@ impl App {
         let p = self.boards.last().unwrap();
         let winner = if self.resigned { Some(!self.my()) } else if p.is_checkmate() { Some(!p.turn()) } else { None };
         let result = match winner { Some(Color::White) => "1-0", Some(Color::Black) => "0-1", None => "1/2-1/2" };
-        self.game_pgn = to_pgn(&self.boards[0], &self.sans, result, self.white, self.elo, &today());
+        let elo = if self.duel { [Some(self.elo), Some(self.elo_b)] } else if self.white { [None, Some(self.elo)] } else { [Some(self.elo), None] };
+        self.game_pgn = to_pgn(&self.boards[0], &self.sans, result, elo, &today());
     }
     fn review_game(&mut self) {
         if self.mv.is_empty() { self.err = "No moves to review".into(); return }
@@ -223,6 +230,9 @@ impl App {
         self.play(kind(&p, &m, &n));
         self.boards.push(n);
         self.mv.push(m);
+        let l = self.boards.last().unwrap();
+        let k = key(l);
+        self.draw = self.duel && (l.halfmoves() >= 100 || self.boards.iter().filter(|x| key(x) == k).count() >= 3);
         (self.sel, self.thinking, self.ebest, self.sc) = (None, false, None, true);
         self.finish();
         self.kick();
@@ -308,9 +318,9 @@ impl App {
         let s = if self.rev { format!("Review - move {}/{}", self.ply, self.mv.len()) }
             else if self.resigned { format!("You resigned - {} wins", if self.white { "Black" } else { "White" }) }
             else if p.is_checkmate() { format!("Checkmate - {} wins", if p.turn() == Color::White { "Black" } else { "White" }) }
-            else if p.is_game_over() { "Draw".into() }
+            else if self.over() { "Draw".into() }
             else if !self.ready { if self.loading { "Loading Stockfish...".into() } else { "Engine unavailable - reload the page".into() } }
-            else if self.thinking { "Stockfish is thinking...".into() }
+            else if self.thinking { if self.duel { format!("{} ({}) is thinking...", if p.turn() == Color::White { "White" } else { "Black" }, self.elo_now()) } else { "Stockfish is thinking...".into() } }
             else if p.turn() == self.my() { "Your move".into() } else { "Waiting for Stockfish...".into() };
         match self.ev() { Some((c, m)) => format!("{s}   [{}]", etext(c, m)), None => s }
     }
@@ -350,11 +360,15 @@ impl eframe::App for App {
         SidePanel::right("p").exact_width(290.).show(ctx, |ui| {
             ui.heading("Chess Studio");
             ui.label(RichText::new(if self.ready { self.ename.as_str() } else if self.loading { "Loading engine…" } else { "No engine" }).weak());
-            ui.add(Slider::new(&mut self.elo, 1320..=3190).text("ELO"));
+            if self.duel {
+                ui.add(Slider::new(&mut self.elo, 1320..=3190).text("White ELO"));
+                ui.add(Slider::new(&mut self.elo_b, 1320..=3190).text("Black ELO"));
+            } else { ui.add(Slider::new(&mut self.elo, 1320..=3190).text("ELO")); }
             ui.horizontal(|ui| {
-                if ui.selectable_label(self.white, "Play White").clicked() { self.white = true; self.new_game(Chess::default()) }
-                if ui.selectable_label(!self.white, "Play Black").clicked() { self.white = false; self.new_game(Chess::default()) }
+                if ui.add_enabled(!self.duel, SelectableLabel::new(self.white, "Play White")).clicked() { self.white = true; self.new_game(Chess::default()) }
+                if ui.add_enabled(!self.duel, SelectableLabel::new(!self.white, "Play Black")).clicked() { self.white = false; self.new_game(Chess::default()) }
             });
+            if ui.selectable_label(self.duel, "SF vs SF Duel").clicked() { self.duel = !self.duel; self.new_game(Chess::default()) }
             ui.horizontal(|ui| {
                 if ui.button("New Game").clicked() { self.new_game(Chess::default()) }
                 if ui.button("Flip Board (F)").clicked() { self.flip = !self.flip }
@@ -401,6 +415,9 @@ impl eframe::App for App {
                 }
                 let f = |c| self.accu(c).map_or("-".to_string(), |a| format!("{a:.1}%"));
                 ui.label(format!("Accuracy   White {}   Black {}", f(Color::White), f(Color::Black)));
+            } else if self.duel {
+                ui.label(format!("Stockfish {} vs Stockfish {}", self.elo, self.elo_b));
+                if self.ended() && !self.mv.is_empty() && ui.button("Review Game").clicked() { self.review_game() }
             } else {
                 ui.label(format!("You play {}", if self.white { "White" } else { "Black" }));
                 ui.weak("Drag or click a piece");
@@ -465,7 +482,7 @@ impl eframe::App for App {
                     Some(Square::new(k * 8 + f))
                 };
                 // input
-                let can = !self.rev && !self.resigned && self.cur().turn() == self.my() && !self.thinking && !self.cur().is_game_over() && self.promo.is_none();
+                let can = !self.duel && !self.rev && !self.resigned && self.cur().turn() == self.my() && !self.thinking && !self.cur().is_game_over() && self.promo.is_none();
                 let q = resp.interact_pointer_pos().and_then(sqat);
                 if can {
                     if resp.drag_started() { if let Some(q) = q { if self.own(q) { self.sel = Some(q); self.drag = true } } }
@@ -567,16 +584,24 @@ mod tests {
     fn exported_pgn_loads_back() {
         let (boards, mv) = read_pgn(IMMORTAL_PGN);
         let sans: Vec<String> = (0..mv.len()).map(|i| SanPlus::from_move(boards[i].clone(), &mv[i]).to_string()).collect();
-        let pgn = to_pgn(&boards[0], &sans, "1-0", true, 2600, &today());
+        let pgn = to_pgn(&boards[0], &sans, "1-0", [None, Some(2600)], &today());
         assert!(pgn.contains("[BlackElo \"2600\"]") && pgn.ends_with("46. Qeh5# 1-0\n"));
         assert_eq!(read_pgn(pgn.as_bytes()).1, mv);
-        assert!(to_pgn(&boards[1], &sans[1..3], "*", true, 1500, "?").ends_with("1... c5 2. Nc3 *\n"));
+        assert!(to_pgn(&boards[1], &sans[1..3], "*", [None, Some(1500)], "?").ends_with("1... c5 2. Nc3 *\n"));
+    }
+    #[test]
+    fn duel_pgn_and_repetition_key() {
+        let p = Chess::default();
+        let pgn = to_pgn(&p, &[], "1/2-1/2", [Some(3200), Some(3100)], "?");
+        assert!(pgn.contains("[Event \"Stockfish Duel\"]") && pgn.contains("[WhiteElo \"3200\"]") && pgn.contains("[BlackElo \"3100\"]"));
+        let moved: Chess = Fen::from_ascii(b"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 5 9").unwrap().into_position(CastlingMode::Standard).unwrap();
+        assert_eq!(key(&p), key(&moved)); // move counters are not part of the position
     }
     #[test]
     fn pgn_with_fen_starts_from_that_position() {
         let start = "4k3/8/8/8/8/8/4P3/4K3 b - - 0 7";
         let p: Chess = Fen::from_ascii(start.as_bytes()).unwrap().into_position(CastlingMode::Standard).unwrap();
-        let pgn = to_pgn(&p, &["Kd7".into(), "e4".into()], "*", true, 1500, "?");
+        let pgn = to_pgn(&p, &["Kd7".into(), "e4".into()], "*", [None, Some(1500)], "?");
         let (boards, mv) = read_pgn(pgn.as_bytes());
         assert_eq!((fen(&boards[0]), mv.len()), (start.to_string(), 2));
         assert!(read_pgn(b"[FEN \"bozuk\"]\n\n1. e4 *").1.is_empty());
