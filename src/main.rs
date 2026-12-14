@@ -23,20 +23,17 @@ fn fen(p: &Chess) -> String { Fen::from_position(p.clone(), EnPassantMode::Legal
 fn etext(cp: i32, m: Option<i32>) -> String { match m { Some(0) => "#".into(), Some(m) => format!("{}M{}", if m < 0 { "-" } else { "" }, m.abs()), None => format!("{:+.1}", cp as f32 / 100.) } }
 fn kind(a: &Chess, m: &Move, b: &Chess) -> usize { let _ = a; if b.is_game_over() { 4 } else if b.is_check() { 2 } else if m.is_castle() { 3 } else if m.is_capture() { 1 } else { 0 } }
 
-/// Static exchange: max material `c` gains by starting a capture sequence on `sq`.
-fn see(b: &Board, sq: Square, c: Color) -> i32 {
-    let (Some(v), Some(f)) = (b.role_at(sq), b.attacks_to(sq, c, b.occupied()).into_iter().min_by_key(|&s| sv(b.role_at(s).unwrap()))) else { return 0 };
-    if b.role_at(f) == Some(Role::King) && b.attacks_to(sq, !c, b.occupied()).any() { return 0 }
-    let mut b2 = b.clone();
-    let p = b2.remove_piece_at(f).unwrap();
-    b2.set_piece_at(sq, p);
-    (sv(v) - see(&b2, sq, !c)).max(0)
+/// Static exchange: max material the side to move gains by capturing on `sq`. Legal moves only, so pinned pieces don't count.
+fn see(p: &Chess, sq: Square) -> i32 {
+    let Some(m) = p.legal_moves().into_iter().filter(|m| m.to() == sq && m.is_capture()).min_by_key(|m| sv(m.role())) else { return 0 };
+    let Ok(n) = p.clone().play(&m) else { return 0 };
+    (m.capture().map_or(0, sv) - see(&n, sq)).max(0)
 }
 fn sac(pos: &Chess, m: &Move, prev: Option<Square>) -> bool {
     let (_, t, pr) = ft(m);
     if matches!(m.role(), Role::Pawn | Role::King) || pr.is_some() || (prev == Some(t) && m.is_capture()) { return false }
     let Ok(n) = pos.clone().play(m) else { return false };
-    see(n.board(), t, n.turn()) - m.capture().map_or(0, sv) >= 2
+    see(&n, t) - m.capture().map_or(0, sv) >= 2
 }
 
 // ---------- sound ----------
@@ -511,6 +508,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pinned_defender_is_not_a_sacrifice() {
+        let (boards, mv) = read_pgn(IMMORTAL_PGN);
+        let is_sac = |i: usize| sac(&boards[i], &mv[i], Some(ft(&mv[i - 1]).1));
+        assert!(!is_sac(64)); // 33.Be6: the g5 knight is pinned to the king
+        assert!(is_sac(40) && is_sac(46) && is_sac(58)); // 21.Rxh5, 24.Ndf5+, 30.Nxf7
+    }
     #[test]
     fn immortal_game_matches_its_analysis() {
         let (boards, mv) = read_pgn(IMMORTAL_PGN);
