@@ -130,7 +130,7 @@ impl Engine {
                 if !matches!(task.kind, Kind::Play(_)) { self.emit(task.gen, task.kind, An { cp, mate: m.then_some(0), ..Default::default() }) }
                 continue;
             }
-            let (limit, mpv, depth, ms) = match task.kind { Kind::Play(_) => (true, 1, 18, 1000), Kind::Eval => (false, 1, 18, 2000), Kind::Review(_) => (false, 2, 22, 3000) };
+            let (limit, mpv, depth, ms) = match task.kind { Kind::Play(_) => (true, 1, 18, 1000), Kind::Eval => (false, 1, 18, 1000), Kind::Review(_) => (false, 2, 16, 500) };
             self.tx(&format!("setoption name UCI_LimitStrength value {limit}"));
             if let Kind::Play(elo) = task.kind { self.tx(&format!("setoption name UCI_Elo value {elo}")) }
             self.tx(&format!("setoption name MultiPV value {mpv}"));

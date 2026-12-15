@@ -7,9 +7,9 @@ use std::{str::FromStr, sync::mpsc::{channel, Receiver, Sender}};
 use wasm_bindgen::JsCast;
 
 const FONT: &[u8] = include_bytes!("../assets/DejaVuSans.ttf");
-const CLS: [(&str, Color32, &str); 6] = [("!!", Color32::from_rgb(38, 193, 176), "Brilliant"), ("!", Color32::from_rgb(92, 139, 222), "Great move"), ("★", Color32::from_rgb(129, 182, 76), "Best"), ("?!", Color32::from_rgb(240, 205, 70), "Inaccuracy"), ("?", Color32::from_rgb(239, 156, 36), "Mistake"), ("??", Color32::from_rgb(214, 57, 52), "Blunder")];
-const LIGHT: Color32 = Color32::from_rgb(240, 217, 181);
-const DARK: Color32 = Color32::from_rgb(181, 136, 99);
+const CLS: [(&str, Color32, &str); 10] = [("!!", Color32::from_rgb(27, 172, 166), "Brilliant"), ("!", Color32::from_rgb(92, 139, 176), "Great"), ("★", Color32::from_rgb(150, 188, 75), "Best"), ("✔", Color32::from_rgb(150, 188, 75), "Excellent"), ("✓", Color32::from_rgb(165, 183, 135), "Good"), ("B", Color32::from_rgb(168, 136, 101), "Book"), ("?!", Color32::from_rgb(247, 198, 49), "Inaccuracy"), ("✗", Color32::from_rgb(238, 107, 85), "Miss"), ("?", Color32::from_rgb(229, 143, 42), "Mistake"), ("??", Color32::from_rgb(202, 52, 49), "Blunder")];
+const LIGHT: Color32 = Color32::from_rgb(238, 238, 210);
+const DARK: Color32 = Color32::from_rgb(118, 150, 86);
 
 // ---------- chess maths ----------
 fn wp(cp: f64) -> f64 { 50. + 50. * (2. / (1. + (-0.00368208 * cp.clamp(-1500., 1500.)).exp()) - 1.) }
@@ -271,18 +271,44 @@ impl App {
         self.prog = 0;
         self.eng.send(Job::Review(self.gen, self.boards.iter().map(fen).collect()));
     }
-    fn classify(&mut self, i: usize) {
-        let (Some(a), Some(b)) = (self.an[i].clone(), self.an[i + 1].clone()) else { return };
-        let (bd, m) = (&self.boards[i], &self.mv[i]);
-        let sg = if bd.turn() == Color::White { 1. } else { -1. };
+    /// (win% before, win% after, loss) for the side that played move `i`.
+    fn loss(&self, i: usize) -> Option<(f64, f64, f64)> {
+        let (a, b) = (self.an.get(i)?.as_ref()?, self.an.get(i + 1)?.as_ref()?);
+        let sg = if self.boards[i].turn() == Color::White { 1. } else { -1. };
         let (bf, af) = (wp(a.cp as f64 * sg), wp(b.cp as f64 * sg));
+        let best = a.best.as_deref() == Some(us(&self.mv[i]).as_str());
+        Some((bf, af, if best { 0. } else { (bf - af).max(0.) }))
+    }
+    fn classify(&mut self, i: usize) {
+        let Some((bf, af, loss)) = self.loss(i) else { return };
+        let (a, bd, m) = (self.an[i].as_ref().unwrap(), &self.boards[i], &self.mv[i]);
+        let sg = if bd.turn() == Color::White { 1. } else { -1. };
         let best = a.best.as_deref() == Some(us(m).as_str());
-        let loss = if best { 0. } else { (bf - af).max(0.) };
-        let c = if loss <= 5. && af >= 45. && sac(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1)) { Some(0) }
-            else if loss >= 20. { Some(5) } else if loss >= 10. { Some(4) } else if loss > 5. { Some(3) }
-            else if best && a.cp2.map_or(false, |c2| bf < 90. && bf - wp(c2 as f64 * sg) >= 12.) { Some(1) }
-            else if best { Some(2) } else { None };
-        (self.acc[i], self.cls[i]) = (Some(macc(loss)), c);
+        let pl = i.checked_sub(1).and_then(|j| self.loss(j)).map_or(0., |l| l.2);
+        // no opening book: early, balanced, near-perfect moves that follow book moves
+        let book = i < 16 && loss <= 2. && (40. ..=60.).contains(&bf) && (i == 0 || self.cls[i - 1] == Some(5));
+        let c = if book { 5 }
+            else if loss <= 5. && af >= 45. && sac(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1)) { 0 }
+            else if loss >= 20. { 9 }
+            else if loss > 5. { match (loss >= 10., pl >= 10.) { (_, true) => 7, (true, _) => 8, _ => 6 } }
+            else if best && a.cp2.map_or(false, |c2| bf < 90. && bf - wp(c2 as f64 * sg) >= 12.) { 1 }
+            else if best { 2 } else if loss <= 2. { 3 } else { 4 };
+        (self.acc[i], self.cls[i]) = (Some(macc(loss)), Some(c));
+    }
+    /// Win-chance graph; click or drag to jump to a move.
+    fn graph(&mut self, ui: &mut Ui) {
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 70.), Sense::click_and_drag());
+        let n = (self.boards.len() - 1).max(1);
+        let x = |k: usize| r.min.x + r.width() * k as f32 / n as f32;
+        let p = ui.painter_at(r);
+        p.rect_filled(r, 3., Color32::from_rgb(64, 61, 57));
+        let pts: Vec<(f32, f32)> = self.an.iter().enumerate().filter_map(|(k, a)| a.as_ref().map(|a| (x(k), r.max.y - r.height() * wp(a.cp as f64) as f32 / 100.))).collect();
+        for w in pts.windows(2) { p.add(Shape::convex_polygon(vec![pos2(w[0].0, r.max.y), pos2(w[0].0, w[0].1), pos2(w[1].0, w[1].1), pos2(w[1].0, r.max.y)], Color32::from_gray(240), Stroke::NONE)); }
+        p.hline(r.x_range(), r.center().y, Stroke::new(1., Color32::from_gray(120)));
+        p.vline(x(self.ply), r.y_range(), Stroke::new(2., Color32::from_rgb(246, 200, 50)));
+        if resp.clicked() || resp.dragged() {
+            if let Some(q) = resp.interact_pointer_pos() { self.set_ply((((q.x - r.min.x) / r.width()).clamp(0., 1.) * n as f32).round() as usize) }
+        }
     }
     fn accu(&self, c: Color) -> Option<f64> {
         let v: Vec<f64> = (0..self.acc.len()).filter(|&i| self.boards[i].turn() == c).filter_map(|i| self.acc[i]).collect();
@@ -401,20 +427,28 @@ impl eframe::App for App {
                     let i = self.ply - 1;
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(format!("{}{} {}", self.boards[i].fullmoves(), if self.boards[i].turn() == Color::White { "." } else { "..." }, self.sans[i])).size(15.));
-                        if let Some(&Some(c)) = self.cls.get(i) { ui.colored_label(CLS[c].1, format!("{}  {}", CLS[c].0, CLS[c].2)); }
+                        if let Some(&Some(c)) = self.cls.get(i) { ui.label(RichText::new(format!("{}  {}", CLS[c].0, CLS[c].2)).font(pf(15.)).color(CLS[c].1)); }
                     });
                     if let Some(&Some(c)) = self.cls.get(i) {
-                        if c >= 3 && self.an[i].as_ref().and_then(|a| a.best.as_deref()) != Some(us(&self.mv[i]).as_str()) { ui.colored_label(Color32::from_rgb(150, 210, 120), format!("Best was: {}", self.best_san(i))); }
+                        if c >= 6 && self.an[i].as_ref().and_then(|a| a.best.as_deref()) != Some(us(&self.mv[i]).as_str()) { ui.colored_label(Color32::from_rgb(150, 210, 120), format!("Best was: {}", self.best_san(i))); }
                     }
                 }
-                for (w, l) in [(Color::White, "W"), (Color::Black, "B")] {
-                    ui.horizontal(|ui| {
-                        ui.label(l);
-                        for (k, c) in CLS.iter().enumerate() { ui.colored_label(c.1, format!("{} {}", c.0, (0..self.cls.len()).filter(|&i| self.cls[i] == Some(k) && self.boards[i].turn() == w).count())); }
-                    });
-                }
                 let f = |c| self.accu(c).map_or("-".to_string(), |a| format!("{a:.1}%"));
-                ui.label(format!("Accuracy   White {}   Black {}", f(Color::White), f(Color::Black)));
+                ui.horizontal(|ui| {
+                    for (c, l) in [(Color::White, "White"), (Color::Black, "Black")] {
+                        ui.vertical(|ui| { ui.label(l); ui.label(RichText::new(f(c)).size(24.).strong()); });
+                        ui.add_space(24.);
+                    }
+                });
+                self.graph(ui);
+                Grid::new("cls").num_columns(3).spacing([18., 2.]).show(ui, |ui| {
+                    ui.label(""); ui.label("White"); ui.label("Black"); ui.end_row();
+                    for (k, c) in CLS.iter().enumerate() {
+                        ui.label(RichText::new(format!("{} {}", c.0, c.2)).font(pf(13.)).color(c.1));
+                        for w in [Color::White, Color::Black] { ui.label((0..self.cls.len()).filter(|&i| self.cls[i] == Some(k) && self.boards[i].turn() == w).count().to_string()); }
+                        ui.end_row();
+                    }
+                });
             } else if self.duel {
                 ui.label(format!("Stockfish {} vs Stockfish {}", self.elo, self.elo_b));
                 if self.ended() && !self.mv.is_empty() && ui.button("Review Game").clicked() { self.review_game() }
@@ -445,7 +479,7 @@ impl eframe::App for App {
                             if k >= n as isize { continue }
                             let k = k as usize;
                             let rs = ui.selectable_label(k as isize == cur, &self.sans[k]);
-                            if let Some(&Some(ci)) = self.cls.get(k) { ui.colored_label(CLS[ci].1, CLS[ci].0); }
+                            if let Some(&Some(ci)) = self.cls.get(k) { ui.label(RichText::new(CLS[ci].0).font(pf(13.)).color(CLS[ci].1)); }
                             if self.rev && rs.clicked() { goto = Some(k + 1) }
                             if self.sc && k as isize == cur { rs.scroll_to_me(None) }
                         }
@@ -467,9 +501,13 @@ impl eframe::App for App {
                 self.bar += (tgt - self.bar) * 0.15;
                 if (tgt - self.bar).abs() > 0.1 { ctx.request_repaint() }
                 let p = ui.painter();
-                p.rect_filled(bar, 0., Color32::from_gray(60));
+                p.rect_filled(bar, 0., Color32::from_rgb(64, 61, 57));
                 let wh = bar.height() * self.bar / 100.;
                 p.rect_filled(if self.flip { Rect::from_min_size(bar.min, vec2(26., wh)) } else { Rect::from_min_size(pos2(bar.min.x, bar.max.y - wh), vec2(26., wh)) }, 0., Color32::from_gray(235));
+                if let Some((c, m)) = self.ev() {
+                    let bot = (c >= 0) != self.flip;
+                    p.text(pos2(bar.center().x, if bot { bar.max.y - 2. } else { bar.min.y + 2. }), if bot { Align2::CENTER_BOTTOM } else { Align2::CENTER_TOP }, etext(c, m).trim_start_matches(['+', '-']), FontId::proportional(10.), Color32::from_gray(if c >= 0 { 40 } else { 235 }));
+                }
                 // geometry
                 let flip = self.flip;
                 let cell = move |s: Square| { let (f, k) = (u32::from(s) % 8, u32::from(s) / 8); if flip { (7 - f, k) } else { (f, 7 - k) } };
@@ -507,8 +545,8 @@ impl eframe::App for App {
                     let (f, k) = (i % 8, i / 8);
                     let rc = Rect::from_min_size(xy(s), vec2(sq, sq));
                     p.rect_filled(rc, 0., if (f + k) % 2 == 1 { LIGHT } else { DARK });
-                    if last.map_or(false, |(a, b)| s == a || s == b) { p.rect_filled(rc, 0., Color32::from_rgba_unmultiplied(255, 235, 60, 95)); }
-                    if Some(s) == self.sel && !self.rev { p.rect_filled(rc, 0., Color32::from_rgba_unmultiplied(40, 200, 40, 110)); }
+                    if last.map_or(false, |(a, b)| s == a || s == b) { p.rect_filled(rc, 0., Color32::from_rgba_unmultiplied(255, 255, 51, 110)); }
+                    if Some(s) == self.sel && !self.rev { p.rect_filled(rc, 0., Color32::from_rgba_unmultiplied(255, 255, 51, 130)); }
                     if Some(s) == chk { p.rect_filled(rc, 0., Color32::from_rgba_unmultiplied(255, 30, 30, 140)); }
                     let (c, w) = cell(s);
                     let lc = if (f + k) % 2 == 1 { DARK } else { LIGHT };
@@ -532,7 +570,7 @@ impl eframe::App for App {
                         let ctr = xy(ft(&self.mv[self.ply - 1]).1) + vec2(sq - 13., 13.);
                         p.circle_filled(ctr, 12., Color32::WHITE);
                         p.circle_filled(ctr, 10., CLS[*c].1);
-                        p.text(ctr, Align2::CENTER_CENTER, CLS[*c].0, FontId::proportional(14.), Color32::WHITE);
+                        p.text(ctr, Align2::CENTER_CENTER, CLS[*c].0, pf(14.), Color32::WHITE);
                     }
                 }
                 if let (true, Some(s), Some(q)) = (self.drag, self.sel, ctx.pointer_latest_pos()) {
