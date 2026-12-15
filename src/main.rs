@@ -115,6 +115,12 @@ fn to_pgn(start: &Chess, sans: &[String], result: &str, elo: [Option<i32>; 2], d
     s + result + "\n"
 }
 
+/// Plies to keep so that it is `me` to move again; `None` if `me` has not moved yet.
+fn takeback(boards: &[Chess], me: Color) -> Option<usize> { boards[..boards.len() - 1].iter().rposition(|p| p.turn() == me) }
+
+/// First Miss/Mistake/Blunder at or after `from`, wrapping around.
+fn next_mistake(cls: &[Option<usize>], from: usize) -> Option<usize> { (from..cls.len()).chain(0..from.min(cls.len())).find(|&i| cls[i].is_some_and(|c| c >= 7)) }
+
 // ---------- UI ----------
 fn glyph(r: Role) -> char { match r { Role::King => '♚', Role::Queen => '♛', Role::Rook => '♜', Role::Bishop => '♝', Role::Knight => '♞', Role::Pawn => '♟' } }
 fn pf(s: f32) -> FontId { FontId::new(s, FontFamily::Name("pc".into())) }
@@ -132,7 +138,7 @@ struct App {
     elo: i32, elo_b: i32, duel: bool, draw: bool, white: bool, mute: bool, hint: bool, flip: bool, sc: bool,
     boards: Vec<Chess>, mv: Vec<Move>, sans: Vec<String>, eval: Option<(i32, Option<i32>)>, ebest: Option<String>,
     sel: Option<Square>, drag: bool, promo: Option<(Square, Square)>, bar: f32, fen_dlg: Option<String>,
-    rev: bool, an: Vec<Option<An>>, cls: Vec<Option<usize>>, acc: Vec<Option<f64>>, ply: usize, arrow2: bool, prog: usize, resigned: bool, game_pgn: String, light: bool,
+    rev: bool, an: Vec<Option<An>>, cls: Vec<Option<usize>>, acc: Vec<Option<f64>>, ply: usize, arrow2: bool, prog: usize, resigned: bool, game_pgn: String, light: bool, quiz: bool,
     snd: Option<web_sys::AudioContext>,
 }
 
@@ -155,7 +161,7 @@ impl App {
             eng: Engine::new(cc.egui_ctx.clone()), pgn_tx, pgn_rx, cfg: s.clone(), gen: 0, ready: false, loading: false, thinking: false, ename: String::new(), err: String::new(), note: String::new(),
             elo: v.first().and_then(|x| x.parse().ok()).unwrap_or(1500).clamp(1320, 3190), elo_b: 3100, duel: false, draw: false, white: v.get(1) != Some(&"b"), mute: v.get(2) == Some(&"m"), hint: false, flip: false, sc: false,
             boards: vec![], mv: vec![], sans: vec![], eval: None, ebest: None, sel: None, drag: false, promo: None, bar: 50., fen_dlg: None,
-            rev: false, an: vec![], cls: vec![], acc: vec![], ply: 0, arrow2: false, prog: 0, resigned: false, game_pgn: String::new(), snd: web_sys::AudioContext::new().ok(),
+            rev: false, an: vec![], cls: vec![], acc: vec![], ply: 0, arrow2: false, prog: 0, resigned: false, game_pgn: String::new(), quiz: false, snd: web_sys::AudioContext::new().ok(),
         };
         a.new_game(Chess::default());
         a.loading = true;
@@ -185,7 +191,7 @@ impl App {
     }
     fn new_game(&mut self, p: Chess) {
         self.bump();
-        self.rev = false;
+        (self.rev, self.quiz) = (false, false);
         (self.boards, self.mv, self.sans, self.an, self.cls, self.acc) = (vec![p], vec![], vec![], vec![], vec![], vec![]);
         (self.sel, self.promo, self.drag, self.eval, self.ebest, self.flip) = (None, None, false, None, None, !self.white);
         (self.resigned, self.draw, self.err, self.note) = (false, false, String::new(), String::new());
@@ -213,6 +219,7 @@ impl App {
         if self.mv.is_empty() { self.err = "No moves to review".into(); return }
         self.bump();
         (self.rev, self.ply, self.sel, self.promo, self.drag, self.sc) = (true, 0, None, None, false, true);
+        self.quiz = false;
         (self.an, self.cls, self.acc, self.prog) = (vec![None; self.boards.len()], vec![None; self.mv.len()], vec![None; self.mv.len()], 0);
         self.err.clear(); self.note.clear();
         self.review();
@@ -223,7 +230,39 @@ impl App {
             None => self.err = "Invalid or illegal FEN".into(),
         }
     }
+    fn undo(&mut self) {
+        let Some(n) = takeback(&self.boards, self.my()) else { return };
+        self.bump();
+        self.boards.truncate(n + 1); self.mv.truncate(n); self.sans.truncate(n);
+        (self.sel, self.promo, self.drag, self.ebest, self.resigned, self.draw, self.sc) = (None, None, false, None, false, false, true);
+        self.game_pgn.clear();
+        self.kick();
+    }
+    fn play_from_here(&mut self) {
+        let p = self.cur().clone();
+        (self.duel, self.white) = (false, p.turn() == Color::White);
+        self.new_game(p);
+    }
+    fn retry_mistake(&mut self) {
+        // while a puzzle is open, the button skips to the next one
+        let Some(i) = next_mistake(&self.cls, self.ply + usize::from(self.quiz)) else { return };
+        (self.ply, self.quiz, self.sel, self.promo, self.drag, self.sc) = (i, true, None, None, false, true);
+        self.flip = self.boards[i].turn() == Color::Black;
+        self.note = format!("You played {}. Find the best move.", self.sans[i]);
+    }
+    fn guess(&mut self, m: Move) {
+        self.sel = None;
+        if self.an[self.ply].as_ref().and_then(|a| a.best.as_deref()) == Some(us(&m).as_str()) {
+            self.quiz = false;
+            self.note = "Correct!".into();
+        } else { self.note = "Not the best move, try again.".into(); }
+    }
+    fn load_text(&mut self, s: &str) {
+        if Fen::from_ascii(s.trim().as_bytes()).is_ok() { return self.load_fen(s) }
+        if self.open_pgn(s.trim().as_bytes()) { self.review() }
+    }
     fn push_move(&mut self, m: Move) {
+        if self.rev { return self.guess(m) }
         let p = self.cur().clone();
         let Ok(n) = p.clone().play(&m) else { return };
         self.sans.push(SanPlus::from_move(p.clone(), &m).to_string());
@@ -232,7 +271,7 @@ impl App {
         self.mv.push(m);
         let l = self.boards.last().unwrap();
         let k = key(l);
-        self.draw = self.duel && (l.halfmoves() >= 100 || self.boards.iter().filter(|x| key(x) == k).count() >= 3);
+        self.draw = l.halfmoves() >= 100 || self.boards.iter().filter(|x| key(x) == k).count() >= 3;
         (self.sel, self.thinking, self.ebest, self.sc) = (None, false, None, true);
         self.finish();
         self.kick();
@@ -242,7 +281,7 @@ impl App {
         match ms.len() { 0 => {} 1 => self.push_move(ms[0].clone()), _ => self.promo = Some((f, t)) }
     }
     fn tg(&self, s: Square) -> Vec<Square> { self.cur().legal_moves().iter().map(ft).filter(|x| x.0 == s).map(|x| x.1).collect() }
-    fn own(&self, s: Square) -> bool { self.cur().board().color_at(s) == Some(self.my()) }
+    fn own(&self, s: Square) -> bool { self.cur().board().color_at(s) == Some(self.cur().turn()) }
     fn toggle_arrow(&mut self) { if self.rev { self.arrow2 = !self.arrow2 } else { self.hint = !self.hint } }
 
     fn load_pgn(&mut self, d: &[u8]) {
@@ -256,7 +295,7 @@ impl App {
         self.sans = (0..mv.len()).map(|i| SanPlus::from_move(boards[i].clone(), &mv[i]).to_string()).collect();
         (self.boards, self.mv, self.rev, self.ply, self.flip, self.sel, self.promo, self.sc) = (boards, mv, true, 0, false, None, None, true);
         (self.an, self.cls, self.acc, self.prog) = (vec![None; self.boards.len()], vec![None; self.mv.len()], vec![None; self.mv.len()], 0);
-        self.err.clear(); self.note.clear(); self.game_pgn.clear();
+        self.err.clear(); self.note.clear(); self.game_pgn.clear(); self.quiz = false;
         true
     }
     fn load_immortal(&mut self) {
@@ -316,7 +355,7 @@ impl App {
     }
     fn set_ply(&mut self, n: usize) {
         let n = n.min(self.mv.len());
-        if n != self.ply { self.ply = n; self.sc = true; if n > 0 { self.play(kind(&self.boards[n - 1], &self.mv[n - 1], &self.boards[n])) } }
+        if n != self.ply { if self.quiz || self.note == "Correct!" { self.note.clear() } (self.ply, self.sc, self.quiz, self.sel, self.promo, self.drag) = (n, true, false, None, None, false); if n > 0 { self.play(kind(&self.boards[n - 1], &self.mv[n - 1], &self.boards[n])) } }
     }
     fn best_san(&self, i: usize) -> String {
         self.an[i].as_ref().and_then(|a| a.best.as_ref()).and_then(|u| Uci::from_str(u).ok()).and_then(|u| u.to_move(&self.boards[i]).ok())
@@ -412,7 +451,7 @@ impl eframe::App for App {
             if ui.button(RichText::new("★ Sefanın ölümsüz maçını incele").color(if self.light { Color32::from_rgb(150, 110, 0) } else { Color32::from_rgb(240, 205, 70) })).clicked() { self.load_immortal() }
             ui.horizontal(|ui| {
                 if ui.button("Copy FEN").clicked() { let f = fen(self.cur()); ui.ctx().copy_text(f); self.note = "FEN copied to clipboard".into(); }
-                if ui.button("Load FEN…").clicked() { self.fen_dlg = Some(fen(self.cur())) }
+                if ui.button("Paste FEN / PGN…").clicked() { self.fen_dlg = Some(String::new()) }
             });
             ui.horizontal(|ui| {
                 if ui.selectable_label(!self.mute, if self.mute { "Sound: Off (M)" } else { "Sound: On (M)" }).clicked() { self.mute = !self.mute }
@@ -433,6 +472,10 @@ impl eframe::App for App {
                         if c >= 6 && self.an[i].as_ref().and_then(|a| a.best.as_deref()) != Some(us(&self.mv[i]).as_str()) { ui.colored_label(Color32::from_rgb(150, 210, 120), format!("Best was: {}", self.best_san(i))); }
                     }
                 }
+                ui.horizontal(|ui| {
+                    if next_mistake(&self.cls, 0).is_some() && ui.button("Retry Mistakes").clicked() { self.retry_mistake() }
+                    if !self.cur().is_game_over() && ui.button("Play From Here").clicked() { self.play_from_here() }
+                });
                 let f = |c| self.accu(c).map_or("-".to_string(), |a| format!("{a:.1}%"));
                 ui.horizontal(|ui| {
                     for (c, l) in [(Color::White, "White"), (Color::Black, "Black")] {
@@ -455,6 +498,7 @@ impl eframe::App for App {
             } else {
                 ui.label(format!("You play {}", if self.white { "White" } else { "Black" }));
                 ui.weak("Drag or click a piece");
+                if takeback(&self.boards, self.my()).is_some() && ui.button("Undo").clicked() { self.undo() }
                 if self.ended() { if !self.mv.is_empty() && ui.button("Review Game").clicked() { self.review_game() } }
                 else if ui.button("Resign").clicked() { self.resign() }
             }
@@ -520,7 +564,7 @@ impl eframe::App for App {
                     Some(Square::new(k * 8 + f))
                 };
                 // input
-                let can = !self.duel && !self.rev && !self.resigned && self.cur().turn() == self.my() && !self.thinking && !self.cur().is_game_over() && self.promo.is_none();
+                let can = (self.quiz || (!self.duel && !self.rev && !self.resigned && self.cur().turn() == self.my() && !self.thinking)) && !self.cur().is_game_over() && self.promo.is_none();
                 let q = resp.interact_pointer_pos().and_then(sqat);
                 if can {
                     if resp.drag_started() { if let Some(q) = q { if self.own(q) { self.sel = Some(q); self.drag = true } } }
@@ -546,7 +590,7 @@ impl eframe::App for App {
                     let rc = Rect::from_min_size(xy(s), vec2(sq, sq));
                     p.rect_filled(rc, 0., if (f + k) % 2 == 1 { LIGHT } else { DARK });
                     if last.map_or(false, |(a, b)| s == a || s == b) { p.rect_filled(rc, 0., Color32::from_rgba_unmultiplied(255, 255, 51, 110)); }
-                    if Some(s) == self.sel && !self.rev { p.rect_filled(rc, 0., Color32::from_rgba_unmultiplied(255, 255, 51, 130)); }
+                    if Some(s) == self.sel && (!self.rev || self.quiz) { p.rect_filled(rc, 0., Color32::from_rgba_unmultiplied(255, 255, 51, 130)); }
                     if Some(s) == chk { p.rect_filled(rc, 0., Color32::from_rgba_unmultiplied(255, 30, 30, 140)); }
                     let (c, w) = cell(s);
                     let lc = if (f + k) % 2 == 1 { DARK } else { LIGHT };
@@ -554,12 +598,12 @@ impl eframe::App for App {
                     if c == 0 { p.text(rc.left_top() + vec2(3., 2.), Align2::LEFT_TOP, k + 1, FontId::proportional(12.), lc); }
                     if let Some(pc) = pos.board().piece_at(s) { if Some(s) != hide { piece(&p, rc.center() + vec2(0., 2.), sq * 0.78, pc) } }
                 }
-                if let (false, Some(s)) = (self.rev, self.sel) {
+                if let (true, Some(s)) = (!self.rev || self.quiz, self.sel) {
                     for t in self.tg(s) {
                         if pos.board().piece_at(t).is_some() { p.circle_stroke(cen(t), sq / 2. - 3., Stroke::new(6f32, Color32::from_black_alpha(70))); } else { p.circle_filled(cen(t), sq / 6., Color32::from_black_alpha(70)); }
                     }
                 }
-                let arrow = if self.rev {
+                let arrow = if self.quiz { None } else if self.rev {
                     (if self.arrow2 { self.ply.checked_sub(1).and_then(|i| self.an[i].as_ref()) } else { self.an[self.ply].as_ref() }).and_then(|a| a.best.clone())
                 } else if self.hint && pos.turn() == self.my() && self.promo.is_none() { self.ebest.clone() } else { None };
                 if let Some(u) = arrow.filter(|u| u.len() >= 4) {
@@ -591,11 +635,11 @@ impl eframe::App for App {
         }
         if let Some(mut s) = self.fen_dlg.take() {
             let (mut open, mut go) = (true, false);
-            Window::new("Load FEN").open(&mut open).collapsible(false).show(ctx, |ui| {
-                ui.add(TextEdit::singleline(&mut s).desired_width(420.));
+            Window::new("Paste FEN or PGN").open(&mut open).collapsible(false).show(ctx, |ui| {
+                ScrollArea::vertical().max_height(200.).show(ui, |ui| ui.add(TextEdit::multiline(&mut s).desired_width(420.).desired_rows(6)));
                 go = ui.button("Load").clicked();
             });
-            if go { self.load_fen(&s) } else if open { self.fen_dlg = Some(s) }
+            if go { self.load_text(&s) } else if open { self.fen_dlg = Some(s) }
         }
     }
 }
@@ -626,6 +670,16 @@ mod tests {
         assert!(pgn.contains("[BlackElo \"2600\"]") && pgn.ends_with("46. Qeh5# 1-0\n"));
         assert_eq!(read_pgn(pgn.as_bytes()).1, mv);
         assert!(to_pgn(&boards[1], &sans[1..3], "*", [None, Some(1500)], "?").ends_with("1... c5 2. Nc3 *\n"));
+    }
+    #[test]
+    fn takeback_and_mistakes() {
+        let (boards, _) = read_pgn(b"1. e4 e5 2. Nf3 *");
+        assert_eq!(takeback(&boards, Color::White), Some(2));
+        assert_eq!(takeback(&boards, Color::Black), Some(1));
+        assert_eq!(takeback(&boards[..2], Color::Black), None);
+        let cls = [Some(2), Some(9), None, Some(7)];
+        assert_eq!((next_mistake(&cls, 0), next_mistake(&cls, 2), next_mistake(&cls, 4)), (Some(1), Some(3), Some(1)));
+        assert_eq!(next_mistake(&[Some(6)], 0), None);
     }
     #[test]
     fn duel_pgn_and_repetition_key() {

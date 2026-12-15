@@ -8,7 +8,8 @@ Play against Stockfish and review PGN games in the browser. Written in Rust with
 
 - Play White or Black, engine strength 1320–3190 ELO
 - PGN analysis with move classification and accuracy
-- FEN copy and load, hint arrow, sounds
+- Undo, play from a reviewed position, retry your mistakes
+- FEN copy, FEN / PGN paste, hint arrow, sounds
 - Keys: `F` flip, `M` mute, `H` hint, arrows / Home / End in review
 
 ## Build
