@@ -7,7 +7,7 @@ use std::{str::FromStr, sync::mpsc::{channel, Receiver, Sender}};
 use wasm_bindgen::JsCast;
 
 const FONT: &[u8] = include_bytes!("../assets/DejaVuSans.ttf");
-const CLS: [(&str, Color32, &str); 10] = [("!!", Color32::from_rgb(27, 172, 166), "Brilliant"), ("!", Color32::from_rgb(92, 139, 176), "Great"), ("★", Color32::from_rgb(150, 188, 75), "Best"), ("✔", Color32::from_rgb(150, 188, 75), "Excellent"), ("✓", Color32::from_rgb(165, 183, 135), "Good"), ("B", Color32::from_rgb(168, 136, 101), "Book"), ("?!", Color32::from_rgb(247, 198, 49), "Inaccuracy"), ("✗", Color32::from_rgb(238, 107, 85), "Miss"), ("?", Color32::from_rgb(229, 143, 42), "Mistake"), ("??", Color32::from_rgb(202, 52, 49), "Blunder")];
+const CLS: [(&str, Color32, &str); 10] = [("!!", Color32::from_rgb(27, 172, 166), "Brilliant"), ("!", Color32::from_rgb(92, 139, 176), "Great"), ("★", Color32::from_rgb(150, 188, 75), "Best"), ("👍", Color32::from_rgb(150, 188, 75), "Excellent"), ("✓", Color32::from_rgb(165, 183, 135), "Good"), ("📖", Color32::from_rgb(168, 136, 101), "Book"), ("?!", Color32::from_rgb(247, 198, 49), "Inaccuracy"), ("✗", Color32::from_rgb(238, 107, 85), "Miss"), ("?", Color32::from_rgb(229, 143, 42), "Mistake"), ("??", Color32::from_rgb(202, 52, 49), "Blunder")];
 const LIGHT: Color32 = Color32::from_rgb(238, 238, 210);
 const DARK: Color32 = Color32::from_rgb(118, 150, 86);
 
