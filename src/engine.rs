@@ -130,12 +130,12 @@ impl Engine {
                 if !matches!(task.kind, Kind::Play(_)) { self.emit(task.gen, task.kind, An { cp, mate: m.then_some(0), ..Default::default() }) }
                 continue;
             }
-            let (limit, mpv, ms) = match task.kind { Kind::Play(_) => (true, 1, 1000), Kind::Eval => (false, 1, 2000), Kind::Review(_) => (false, 2, 1500) };
+            let (limit, mpv, depth, ms) = match task.kind { Kind::Play(_) => (true, 1, 18, 1000), Kind::Eval => (false, 1, 18, 2000), Kind::Review(_) => (false, 2, 22, 3000) };
             self.tx(&format!("setoption name UCI_LimitStrength value {limit}"));
             if let Kind::Play(elo) = task.kind { self.tx(&format!("setoption name UCI_Elo value {elo}")) }
             self.tx(&format!("setoption name MultiPV value {mpv}"));
             self.tx(&format!("position fen {}", task.fen));
-            self.tx(&if limit { format!("go movetime {ms}") } else { format!("go depth 18 movetime {ms}") });
+            self.tx(&if limit { format!("go movetime {ms}") } else { format!("go depth {depth} movetime {ms}") });
             let sign = if pos.turn() == Color::White { 1 } else { -1 };
             self.busy = Some(Search { task, sign, lines: [None; 2], pv: None });
         }
