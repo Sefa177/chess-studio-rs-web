@@ -343,8 +343,7 @@ impl App {
         let (a, b) = (self.an.get(i)?.as_ref()?, self.an.get(i + 1)?.as_ref()?);
         let sg = if self.boards[i].turn() == Color::White { 1. } else { -1. };
         let (bf, af) = (win_pct(a.cp as f64 * sg), win_pct(b.cp as f64 * sg));
-        let best = a.best.as_deref() == Some(us(&self.mv[i]).as_str());
-        Some((bf, af, if best { 0. } else { (bf - af).max(0.) }))
+        Some((bf, af, (bf - af).max(0.)))
     }
     fn classify(&mut self, i: usize) {
         let Some((bf, af, loss)) = self.loss(i) else { return };
@@ -357,9 +356,9 @@ impl App {
         let book = i < BOOK_PLIES && loss <= 2. && (40. ..=60.).contains(&bf) && (i == 0 || self.cls[i - 1] == Some(BOOK_CLASS));
         let c = if book { BOOK_CLASS }
             else if loss <= 5. && af >= 45. && sac(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1)) { 0 }
-            else if loss >= 20. { 9 }
+            else if loss >= 26. { 9 }
             else if loss > 5. { match (loss >= 10., pl >= 10.) { (_, true) => 7, (true, _) => 8, _ => 6 } }
-            else if best && loss <= 1.5 && !recapture && bd.legal_moves().len() > 2 && a.cp2.map_or(false, |c2| bf - win_pct(c2 as f64 * sg) >= 14.0) { 1 }
+            else if best && loss <= 1.5 && !recapture && bd.legal_moves().len() > 2 && a.cp2.map_or(false, |c2| bf - win_pct(c2 as f64 * sg) >= 16.0) { 1 }
             else if best && loss <= 1.5 { 2 } else if loss <= 2. { 3 } else { 4 };
         let c = if matches!(c, 4 | 6) && tricky(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1), a.best.as_deref()) { 10 } else { c };
         (self.acc[i], self.cls[i]) = (Some(if c == BOOK_CLASS { 100.0 } else { move_accuracy(loss) }), Some(c));
