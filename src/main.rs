@@ -18,6 +18,15 @@ const DARK: Color32 = Color32::from_rgb(118, 150, 86);
 // ---------- chess maths ----------
 fn win_pct(cp: f64) -> f64 { 50.0 + 50.0 * (2.0 / (1.0 + (-0.00368208 * cp).exp()) - 1.0) }
 fn move_accuracy(win_loss: f64) -> f64 { (103.1668 * (-0.04354 * win_loss.max(0.0)).exp() - 3.1669).clamp(0.0, 100.0) }
+fn accuracy_loss(win_loss: f64, cp_loss: f64, win_before: f64) -> f64 {
+    win_loss.max(cp_loss / 25.0 * ((50.0 - win_before) / 50.0).clamp(0.0, 1.0))
+}
+fn is_blunder(win_loss: f64, cp_loss: f64, playable: bool) -> bool {
+    win_loss >= 20.0 || playable && cp_loss >= 250.0
+}
+fn is_mistake(win_loss: f64, cp_loss: f64, playable: bool) -> bool {
+    win_loss >= 10.0 || playable && cp_loss >= 120.0
+}
 fn sv(r: Role) -> i32 { match r { Role::Pawn => 1, Role::Knight | Role::Bishop => 3, Role::Rook => 5, Role::Queen => 9, Role::King => 100 } }
 fn mat(b: &Board, c: Color) -> i32 { Role::ALL.iter().map(|&r| if r == Role::King { 0 } else { sv(r) * (b.by_color(c) & b.by_role(r)).count() as i32 }).sum() }
 fn caps(b: &Board, c: Color) -> Vec<Role> { let mut v = vec![]; for (r, n) in [(Role::Queen, 1), (Role::Rook, 2), (Role::Bishop, 2), (Role::Knight, 2), (Role::Pawn, 8)] { for _ in (b.by_color(c) & b.by_role(r)).count()..n { v.push(r) } } v }
@@ -93,6 +102,8 @@ fn synth(k: usize) -> Vec<f32> {
 const IMMORTAL_PGN: &[u8] = include_bytes!("immortal.pgn");
 // Pre-computed Stockfish 19 analysis, one line per position: "cp mate best cp2" (White's view, "-" = none).
 const IMMORTAL_EVAL: &str = include_str!("immortal.eval");
+
+struct MoveLoss { before: f64, after: f64, win_loss: f64, cp_loss: f64, playable: bool }
 
 fn immortal_eval() -> Vec<An> {
     IMMORTAL_EVAL.lines().map(|l| {
@@ -338,30 +349,44 @@ impl App {
         self.prog = 0;
         self.eng.send(Job::Review(self.gen, self.boards.iter().map(fen).collect()));
     }
-    /// (win% before, win% after, loss) for the side that played move `i`.
-    fn loss(&self, i: usize) -> Option<(f64, f64, f64)> {
+    /// Win% and centipawn loss for the side that played move `i`.
+    fn loss(&self, i: usize) -> Option<MoveLoss> {
         let (a, b) = (self.an.get(i)?.as_ref()?, self.an.get(i + 1)?.as_ref()?);
         let sg = if self.boards[i].turn() == Color::White { 1. } else { -1. };
         let (bf, af) = (win_pct(a.cp as f64 * sg), win_pct(b.cp as f64 * sg));
-        Some((bf, af, (bf - af).max(0.)))
+        Some(MoveLoss {
+            before: bf,
+            after: af,
+            win_loss: (bf - af).max(0.),
+            cp_loss: ((a.cp as f64 - b.cp as f64) * sg).max(0.),
+            playable: a.mate.is_none(),
+        })
     }
     fn classify(&mut self, i: usize) {
-        let Some((bf, af, loss)) = self.loss(i) else { return };
+        let Some(scored) = self.loss(i) else { return };
+        let MoveLoss { before: bf, after: af, win_loss, cp_loss, playable } = scored;
         let (a, bd, m) = (self.an[i].as_ref().unwrap(), &self.boards[i], &self.mv[i]);
         let sg = if bd.turn() == Color::White { 1. } else { -1. };
         let best = a.best.as_deref() == Some(us(m).as_str());
         let recapture = m.is_capture() && i.checked_sub(1).is_some_and(|j| self.mv[j].is_capture() && ft(&self.mv[j]).1 == ft(m).1);
-        let pl = i.checked_sub(1).and_then(|j| self.loss(j)).map_or(0., |l| l.2);
+        let previous_mistake = i.checked_sub(1).and_then(|j| self.loss(j))
+            .is_some_and(|l| is_mistake(l.win_loss, l.cp_loss, l.playable));
         // no opening book: early, balanced, near-perfect moves that follow book moves
-        let book = i < BOOK_PLIES && loss <= 2. && (40. ..=60.).contains(&bf) && (i == 0 || self.cls[i - 1] == Some(BOOK_CLASS));
+        let book = i < BOOK_PLIES && win_loss <= 2. && (40. ..=60.).contains(&bf) && (i == 0 || self.cls[i - 1] == Some(BOOK_CLASS));
+        let second_best_gap = a.cp2.map(|c2| bf - win_pct(c2 as f64 * sg));
+        let great = best && !recapture && bd.legal_moves().len() > 2
+            && second_best_gap.is_some_and(|gap| gap >= 17.5);
         let c = if book { BOOK_CLASS }
-            else if loss <= 5. && af >= 45. && sac(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1)) { 0 }
-            else if loss >= 26. { 9 }
-            else if loss > 5. { match (loss >= 10., pl >= 10.) { (_, true) => 7, (true, _) => 8, _ => 6 } }
-            else if best && loss <= 1.5 && !recapture && bd.legal_moves().len() > 2 && a.cp2.map_or(false, |c2| bf - win_pct(c2 as f64 * sg) >= 16.0) { 1 }
-            else if best && loss <= 1.5 { 2 } else if loss <= 2. { 3 } else { 4 };
+            else if win_loss <= 5. && af >= 45. && sac(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1)) { 0 }
+            else if great { 1 }
+            else if best || win_loss <= 0.5 { 2 }
+            else if is_blunder(win_loss, cp_loss, playable) { 9 }
+            else if is_mistake(win_loss, cp_loss, playable) || win_loss > 5. {
+                match (is_mistake(win_loss, cp_loss, playable), previous_mistake) { (_, true) => 7, (true, _) => 8, _ => 6 }
+            }
+            else if win_loss <= 2. { 3 } else { 4 };
         let c = if matches!(c, 4 | 6) && tricky(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1), a.best.as_deref()) { 10 } else { c };
-        (self.acc[i], self.cls[i]) = (Some(if c == BOOK_CLASS { 100.0 } else { move_accuracy(loss) }), Some(c));
+        (self.acc[i], self.cls[i]) = (Some(if c == BOOK_CLASS { 100.0 } else { move_accuracy(accuracy_loss(win_loss, cp_loss, bf)) }), Some(c));
     }
     /// Win-chance graph; click or drag to jump to a move.
     fn graph(&mut self, ui: &mut Ui) {
@@ -684,6 +709,21 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn centipawn_loss_penalizes_losing_positions() {
+        let losing = accuracy_loss(2.0, 100.0, 10.0);
+        assert!(losing > 2.0);
+        assert!(move_accuracy(losing) < move_accuracy(2.0));
+        assert_eq!(accuracy_loss(2.0, 100.0, 75.0), 2.0);
+    }
+    #[test]
+    fn centipawn_error_thresholds_respect_playability() {
+        assert!(is_blunder(0.0, 250.0, true));
+        assert!(!is_blunder(0.0, 250.0, false));
+        assert!(is_mistake(0.0, 120.0, true));
+        assert!(is_blunder(20.0, 0.0, false));
+        assert!(is_mistake(10.0, 0.0, false));
+    }
     #[test]
     fn pinned_defender_is_not_a_sacrifice() {
         let (boards, mv) = read_pgn(IMMORTAL_PGN);
