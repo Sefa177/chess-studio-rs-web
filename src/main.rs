@@ -8,6 +8,10 @@ use wasm_bindgen::JsCast;
 
 const FONT: &[u8] = include_bytes!("../assets/DejaVuSans.ttf");
 const CLS: [(&str, Color32, &str); 11] = [("!!", Color32::from_rgb(27, 172, 166), "Brilliant"), ("!", Color32::from_rgb(92, 139, 176), "Great"), ("★", Color32::from_rgb(150, 188, 75), "Best"), ("👍", Color32::from_rgb(150, 188, 75), "Excellent"), ("✓", Color32::from_rgb(165, 183, 135), "Good"), ("📖", Color32::from_rgb(168, 136, 101), "Book"), ("?!", Color32::from_rgb(247, 198, 49), "Inaccuracy"), ("✗", Color32::from_rgb(238, 107, 85), "Miss"), ("?", Color32::from_rgb(229, 143, 42), "Mistake"), ("??", Color32::from_rgb(202, 52, 49), "Blunder"), ("!?", Color32::from_rgb(150, 100, 200), "Tricky")];
+const BOOK_CLASS: usize = 5;
+const BOOK_PLIES: usize = 6;
+const TRICKY_SAC_GAIN: i32 = 2;
+const TRICKY_FORK_TARGETS: usize = 2;
 const LIGHT: Color32 = Color32::from_rgb(238, 238, 210);
 const DARK: Color32 = Color32::from_rgb(118, 150, 86);
 
@@ -35,7 +39,7 @@ fn sac(pos: &Chess, m: &Move, prev: Option<Square>) -> bool {
     let (_, t, pr) = ft(m);
     if matches!(m.role(), Role::Pawn | Role::King) || pr.is_some() || (prev == Some(t) && m.is_capture()) { return false }
     let Ok(n) = pos.clone().play(m) else { return false };
-    see(&n, t) - m.capture().map_or(0, sv) >= 2
+    see(&n, t) - m.capture().map_or(0, sv) >= TRICKY_SAC_GAIN
 }
 /// Chess.com "Tricky" threat: sacrifice, mate threat, or fork (check counts as a target). Retreats, promotions and recaptures never count.
 fn threat(pos: &Chess, m: &Move, prev: Option<Square>) -> bool {
@@ -50,7 +54,7 @@ fn threat(pos: &Chess, m: &Move, prev: Option<Square>) -> bool {
         let r = b.role_at(s).unwrap();
         r != Role::King && (sv(r) > sv(m.role()) || (b.attacks_to(s, !me, occ) & !Bitboard::from_square(s)).is_empty())
     }).count();
-    if hit + n.is_check() as usize >= 2 { return true }
+    if hit + n.is_check() as usize >= TRICKY_FORK_TARGETS { return true }
     if n.is_check() || mate1(pos) { return false }
     let mut st = n.into_setup(EnPassantMode::Legal);
     (st.turn, st.ep_square) = (me, None);
@@ -350,15 +354,15 @@ impl App {
         let recapture = m.is_capture() && i.checked_sub(1).is_some_and(|j| self.mv[j].is_capture() && ft(&self.mv[j]).1 == ft(m).1);
         let pl = i.checked_sub(1).and_then(|j| self.loss(j)).map_or(0., |l| l.2);
         // no opening book: early, balanced, near-perfect moves that follow book moves
-        let book = i < 16 && loss <= 2. && (40. ..=60.).contains(&bf) && (i == 0 || self.cls[i - 1] == Some(5));
-        let c = if book { 5 }
+        let book = i < BOOK_PLIES && loss <= 2. && (40. ..=60.).contains(&bf) && (i == 0 || self.cls[i - 1] == Some(BOOK_CLASS));
+        let c = if book { BOOK_CLASS }
             else if loss <= 5. && af >= 45. && sac(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1)) { 0 }
             else if loss >= 20. { 9 }
             else if loss > 5. { match (loss >= 10., pl >= 10.) { (_, true) => 7, (true, _) => 8, _ => 6 } }
-            else if best && loss <= 1.2 && !recapture && bd.legal_moves().len() > 2 && af >= 55. && bf < 88. && a.cp2.map_or(false, |c2| bf - win_pct(c2 as f64 * sg) >= 14.5) { 1 }
-            else if best { 2 } else if loss <= 2. { 3 } else { 4 };
+            else if best && loss <= 1.5 && !recapture && bd.legal_moves().len() > 2 && a.cp2.map_or(false, |c2| bf - win_pct(c2 as f64 * sg) >= 14.0) { 1 }
+            else if best && loss <= 1.5 { 2 } else if loss <= 2. { 3 } else { 4 };
         let c = if matches!(c, 4 | 6) && tricky(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1), a.best.as_deref()) { 10 } else { c };
-        (self.acc[i], self.cls[i]) = (Some(move_accuracy(loss)), Some(c));
+        (self.acc[i], self.cls[i]) = (Some(if c == BOOK_CLASS { 100.0 } else { move_accuracy(loss) }), Some(c));
     }
     /// Win-chance graph; click or drag to jump to a move.
     fn graph(&mut self, ui: &mut Ui) {
@@ -376,7 +380,7 @@ impl App {
         }
     }
     fn accu(&self, c: Color) -> Option<f64> {
-        let v: Vec<f64> = (0..self.acc.len()).filter(|&i| self.boards[i].turn() == c && self.cls[i] != Some(5)).filter_map(|i| self.acc[i]).collect();
+        let v: Vec<f64> = (0..self.acc.len()).filter(|&i| self.boards[i].turn() == c).filter_map(|i| self.acc[i]).collect();
         (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
     }
     fn set_ply(&mut self, n: usize) {
