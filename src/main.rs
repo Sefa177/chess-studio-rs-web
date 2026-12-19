@@ -17,9 +17,18 @@ const DARK: Color32 = Color32::from_rgb(118, 150, 86);
 
 // ---------- chess maths ----------
 fn win_pct(cp: f64) -> f64 { 50.0 + 50.0 * (2.0 / (1.0 + (-0.00368208 * cp).exp()) - 1.0) }
-fn move_accuracy(win_loss: f64) -> f64 { (103.1668 * (-0.04354 * win_loss.max(0.0)).exp() - 3.1669).clamp(0.0, 100.0) }
-fn accuracy_loss(win_loss: f64, cp_loss: f64, win_before: f64) -> f64 {
-    win_loss.max(cp_loss / 25.0 * ((50.0 - win_before) / 50.0).clamp(0.0, 1.0))
+fn move_accuracy(win_loss: f64) -> f64 {
+    let win_loss = win_loss.max(0.0);
+    let effective_loss = if win_loss < 6.5 { win_loss * 0.65 } else if win_loss >= 10.0 { win_loss * 1.25 } else { win_loss };
+    (103.1668 * (-0.04354 * effective_loss).exp() - 3.1669).clamp(5.0, 100.0)
+}
+fn caps2_accuracy(scores: &[f64]) -> Option<f64> {
+    if scores.is_empty() { return None }
+    let n = scores.len() as f64;
+    let arithmetic_mean = scores.iter().sum::<f64>() / n;
+    let p = -1.5;
+    let power_mean = (scores.iter().map(|score| score.powf(p)).sum::<f64>() / n).powf(1.0 / p);
+    Some(0.50 * arithmetic_mean + 0.50 * power_mean)
 }
 fn is_blunder(win_loss: f64, cp_loss: f64, playable: bool) -> bool {
     win_loss >= 20.0 || playable && cp_loss >= 250.0
@@ -374,11 +383,10 @@ impl App {
         // no opening book: early, balanced, near-perfect moves that follow book moves
         let book = i < BOOK_PLIES && win_loss <= 2. && (40. ..=60.).contains(&bf) && (i == 0 || self.cls[i - 1] == Some(BOOK_CLASS));
         let second_best_gap = a.cp2.map(|c2| bf - win_pct(c2 as f64 * sg));
-        let great = best && !recapture && bd.legal_moves().len() > 2
-            && second_best_gap.is_some_and(|gap| gap >= 17.5);
         let c = if book { BOOK_CLASS }
             else if win_loss <= 5. && af >= 45. && sac(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1)) { 0 }
-            else if great { 1 }
+            else if best && second_best_gap.is_some_and(|gap| gap >= 22.0) && bf < 85.0 && af >= 55.0
+                && !recapture && bd.legal_moves().len() > 2 { 1 }
             else if best || win_loss <= 0.5 { 2 }
             else if is_blunder(win_loss, cp_loss, playable) { 9 }
             else if is_mistake(win_loss, cp_loss, playable) || win_loss > 5. {
@@ -386,7 +394,7 @@ impl App {
             }
             else if win_loss <= 2. { 3 } else { 4 };
         let c = if matches!(c, 4 | 6) && tricky(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1), a.best.as_deref()) { 10 } else { c };
-        (self.acc[i], self.cls[i]) = (Some(if c == BOOK_CLASS { 100.0 } else { move_accuracy(accuracy_loss(win_loss, cp_loss, bf)) }), Some(c));
+        (self.acc[i], self.cls[i]) = (Some(if c == BOOK_CLASS { 100.0 } else { move_accuracy(win_loss) }), Some(c));
     }
     /// Win-chance graph; click or drag to jump to a move.
     fn graph(&mut self, ui: &mut Ui) {
@@ -405,7 +413,7 @@ impl App {
     }
     fn accu(&self, c: Color) -> Option<f64> {
         let v: Vec<f64> = (0..self.acc.len()).filter(|&i| self.boards[i].turn() == c).filter_map(|i| self.acc[i]).collect();
-        (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
+        caps2_accuracy(&v)
     }
     fn set_ply(&mut self, n: usize) {
         let n = n.min(self.mv.len());
@@ -710,11 +718,21 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
-    fn centipawn_loss_penalizes_losing_positions() {
-        let losing = accuracy_loss(2.0, 100.0, 10.0);
-        assert!(losing > 2.0);
-        assert!(move_accuracy(losing) < move_accuracy(2.0));
-        assert_eq!(accuracy_loss(2.0, 100.0, 75.0), 2.0);
+    fn move_accuracy_softens_small_losses_and_amplifies_large_ones() {
+        let accuracy = |loss: f64| (103.1668 * (-0.04354 * loss).exp() - 3.1669).clamp(5.0, 100.0);
+        assert_eq!(move_accuracy(4.0), accuracy(2.6));
+        assert_eq!(move_accuracy(8.0), accuracy(8.0));
+        assert_eq!(move_accuracy(12.0), accuracy(15.0));
+        assert_eq!(move_accuracy(200.0), 5.0);
+    }
+    #[test]
+    fn caps2_accuracy_blends_arithmetic_and_power_means() {
+        let scores = [100.0, 20.0];
+        let arithmetic = 60.0;
+        let power = ((100.0_f64.powf(-1.5) + 20.0_f64.powf(-1.5)) / 2.0).powf(-1.0 / 1.5);
+        assert_eq!(caps2_accuracy(&[]), None);
+        assert!((caps2_accuracy(&scores).unwrap() - (0.50 * arithmetic + 0.50 * power)).abs() < 1e-10);
+        assert!((caps2_accuracy(&[100.0]).unwrap() - 100.0).abs() < 1e-10);
     }
     #[test]
     fn centipawn_error_thresholds_respect_playability() {
