@@ -12,8 +12,8 @@ const LIGHT: Color32 = Color32::from_rgb(238, 238, 210);
 const DARK: Color32 = Color32::from_rgb(118, 150, 86);
 
 // ---------- chess maths ----------
-fn wp(cp: f64) -> f64 { 50. + 50. * (2. / (1. + (-0.00368208 * cp.clamp(-1500., 1500.)).exp()) - 1.) }
-fn macc(l: f64) -> f64 { (103.1668 * (-0.04354 * l).exp() - 3.1669).clamp(0., 100.) }
+fn win_pct(cp: f64) -> f64 { 50.0 + 50.0 * (2.0 / (1.0 + (-0.00368208 * cp).exp()) - 1.0) }
+fn move_accuracy(win_loss: f64) -> f64 { (103.1668 * (-0.04354 * win_loss.max(0.0)).exp() - 3.1669).clamp(0.0, 100.0) }
 fn sv(r: Role) -> i32 { match r { Role::Pawn => 1, Role::Knight | Role::Bishop => 3, Role::Rook => 5, Role::Queen => 9, Role::King => 100 } }
 fn mat(b: &Board, c: Color) -> i32 { Role::ALL.iter().map(|&r| if r == Role::King { 0 } else { sv(r) * (b.by_color(c) & b.by_role(r)).count() as i32 }).sum() }
 fn caps(b: &Board, c: Color) -> Vec<Role> { let mut v = vec![]; for (r, n) in [(Role::Queen, 1), (Role::Rook, 2), (Role::Bishop, 2), (Role::Knight, 2), (Role::Pawn, 8)] { for _ in (b.by_color(c) & b.by_role(r)).count()..n { v.push(r) } } v }
@@ -338,7 +338,7 @@ impl App {
     fn loss(&self, i: usize) -> Option<(f64, f64, f64)> {
         let (a, b) = (self.an.get(i)?.as_ref()?, self.an.get(i + 1)?.as_ref()?);
         let sg = if self.boards[i].turn() == Color::White { 1. } else { -1. };
-        let (bf, af) = (wp(a.cp as f64 * sg), wp(b.cp as f64 * sg));
+        let (bf, af) = (win_pct(a.cp as f64 * sg), win_pct(b.cp as f64 * sg));
         let best = a.best.as_deref() == Some(us(&self.mv[i]).as_str());
         Some((bf, af, if best { 0. } else { (bf - af).max(0.) }))
     }
@@ -355,10 +355,10 @@ impl App {
             else if loss <= 5. && af >= 45. && sac(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1)) { 0 }
             else if loss >= 20. { 9 }
             else if loss > 5. { match (loss >= 10., pl >= 10.) { (_, true) => 7, (true, _) => 8, _ => 6 } }
-            else if best && !recapture && bd.legal_moves().len() > 2 && af >= 55. && bf < 88. && a.cp2.map_or(false, |c2| bf - wp(c2 as f64 * sg) >= 16.5) { 1 }
+            else if best && loss <= 1.2 && !recapture && bd.legal_moves().len() > 2 && af >= 55. && bf < 88. && a.cp2.map_or(false, |c2| bf - win_pct(c2 as f64 * sg) >= 14.5) { 1 }
             else if best { 2 } else if loss <= 2. { 3 } else { 4 };
         let c = if matches!(c, 4 | 6) && tricky(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1), a.best.as_deref()) { 10 } else { c };
-        (self.acc[i], self.cls[i]) = (Some(macc(loss)), Some(c));
+        (self.acc[i], self.cls[i]) = (Some(move_accuracy(loss)), Some(c));
     }
     /// Win-chance graph; click or drag to jump to a move.
     fn graph(&mut self, ui: &mut Ui) {
@@ -367,7 +367,7 @@ impl App {
         let x = |k: usize| r.min.x + r.width() * k as f32 / n as f32;
         let p = ui.painter_at(r);
         p.rect_filled(r, 3., Color32::from_rgb(64, 61, 57));
-        let pts: Vec<(f32, f32)> = self.an.iter().enumerate().filter_map(|(k, a)| a.as_ref().map(|a| (x(k), r.max.y - r.height() * wp(a.cp as f64) as f32 / 100.))).collect();
+        let pts: Vec<(f32, f32)> = self.an.iter().enumerate().filter_map(|(k, a)| a.as_ref().map(|a| (x(k), r.max.y - r.height() * win_pct(a.cp as f64) as f32 / 100.))).collect();
         for w in pts.windows(2) { p.add(Shape::convex_polygon(vec![pos2(w[0].0, r.max.y), pos2(w[0].0, w[0].1), pos2(w[1].0, w[1].1), pos2(w[1].0, r.max.y)], Color32::from_gray(240), Stroke::NONE)); }
         p.hline(r.x_range(), r.center().y, Stroke::new(1., Color32::from_gray(120)));
         p.vline(x(self.ply), r.y_range(), Stroke::new(2., Color32::from_rgb(246, 200, 50)));
@@ -376,7 +376,7 @@ impl App {
         }
     }
     fn accu(&self, c: Color) -> Option<f64> {
-        let v: Vec<f64> = (0..self.acc.len()).filter(|&i| self.boards[i].turn() == c).filter_map(|i| self.acc[i]).collect();
+        let v: Vec<f64> = (0..self.acc.len()).filter(|&i| self.boards[i].turn() == c && self.cls[i] != Some(5)).filter_map(|i| self.acc[i]).collect();
         (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
     }
     fn set_ply(&mut self, n: usize) {
@@ -567,7 +567,7 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 let (bar, _) = ui.allocate_exact_size(vec2(26., 8. * sq), Sense::hover());
                 let (r, resp) = ui.allocate_exact_size(vec2(8. * sq, 8. * sq), Sense::click_and_drag());
-                let tgt = self.ev().map_or(50., |(c, _)| wp(c as f64) as f32);
+                let tgt = self.ev().map_or(50., |(c, _)| win_pct(c as f64) as f32);
                 self.bar += (tgt - self.bar) * 0.15;
                 if (tgt - self.bar).abs() > 0.1 { ctx.request_repaint() }
                 let p = ui.painter();

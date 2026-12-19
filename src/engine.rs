@@ -12,7 +12,7 @@ pub enum Ev { Ready(String), Eval(u64, An), Move(u64, String), An(u64, usize, An
 
 enum Kind { Eval, Play(i32), Review(usize) }
 struct Task { gen: u64, fen: String, kind: Kind }
-struct Search { task: Task, sign: i32, lines: [Option<(i32, Option<i32>)>; 2], pv: Option<String> }
+struct Search { task: Task, sign: i32, lines: [Option<(i32, Option<i32>)>; 3], pv: Option<String> }
 
 pub struct Engine {
     worker: Option<Worker>,
@@ -94,7 +94,7 @@ impl Engine {
                     if w.contains(&"lowerbound") || w.contains(&"upperbound") { return }
                     let Some(at) = g("score") else { return };
                     let (Some(unit), Some(v)) = (w.get(at + 1), w.get(at + 2).and_then(|v| v.parse::<i32>().ok())) else { return };
-                    let k = g("multipv").and_then(|i| w.get(i + 1)?.parse().ok()).unwrap_or(1usize).clamp(1, 2) - 1;
+                    let k = g("multipv").and_then(|i| w.get(i + 1)?.parse().ok()).unwrap_or(1usize).clamp(1, 3) - 1;
                     let sg = s.sign;
                     s.lines[k] = Some(if *unit == "mate" { (sg * if v > 0 { 10000 - v } else { -10000 - v }, Some(sg * v)) } else { (sg * v, None) });
                     if k == 0 { s.pv = g("pv").and_then(|i| w.get(i + 1)).map(|s| s.to_string()) }
@@ -130,14 +130,14 @@ impl Engine {
                 if !matches!(task.kind, Kind::Play(_)) { self.emit(task.gen, task.kind, An { cp, mate: m.then_some(0), ..Default::default() }) }
                 continue;
             }
-            let (limit, mpv, depth, ms) = match task.kind { Kind::Play(_) => (true, 1, 18, 1000), Kind::Eval => (false, 1, 18, 1000), Kind::Review(_) => (false, 2, 16, 500) };
+            let (limit, mpv, depth, ms) = match task.kind { Kind::Play(_) => (true, 1, 18, 1000), Kind::Eval => (false, 1, 18, 1000), Kind::Review(_) => (false, 3, 18, 1000) };
             self.tx(&format!("setoption name UCI_LimitStrength value {limit}"));
             if let Kind::Play(elo) = task.kind { self.tx(&format!("setoption name UCI_Elo value {elo}")) }
             self.tx(&format!("setoption name MultiPV value {mpv}"));
             self.tx(&format!("position fen {}", task.fen));
             self.tx(&if limit { format!("go movetime {ms}") } else { format!("go depth {depth} movetime {ms}") });
             let sign = if pos.turn() == Color::White { 1 } else { -1 };
-            self.busy = Some(Search { task, sign, lines: [None; 2], pv: None });
+            self.busy = Some(Search { task, sign, lines: [None; 3], pv: None });
         }
     }
 }
