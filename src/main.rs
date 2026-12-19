@@ -347,6 +347,7 @@ impl App {
         let (a, bd, m) = (self.an[i].as_ref().unwrap(), &self.boards[i], &self.mv[i]);
         let sg = if bd.turn() == Color::White { 1. } else { -1. };
         let best = a.best.as_deref() == Some(us(m).as_str());
+        let recapture = m.is_capture() && i.checked_sub(1).is_some_and(|j| self.mv[j].is_capture() && ft(&self.mv[j]).1 == ft(m).1);
         let pl = i.checked_sub(1).and_then(|j| self.loss(j)).map_or(0., |l| l.2);
         // no opening book: early, balanced, near-perfect moves that follow book moves
         let book = i < 16 && loss <= 2. && (40. ..=60.).contains(&bf) && (i == 0 || self.cls[i - 1] == Some(5));
@@ -354,7 +355,7 @@ impl App {
             else if loss <= 5. && af >= 45. && sac(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1)) { 0 }
             else if loss >= 20. { 9 }
             else if loss > 5. { match (loss >= 10., pl >= 10.) { (_, true) => 7, (true, _) => 8, _ => 6 } }
-            else if best && a.cp2.map_or(false, |c2| bf < 90. && bf - wp(c2 as f64 * sg) >= 12.) { 1 }
+            else if best && !recapture && bd.legal_moves().len() > 2 && af >= 55. && bf < 88. && a.cp2.map_or(false, |c2| bf - wp(c2 as f64 * sg) >= 22.) { 1 }
             else if best { 2 } else if loss <= 2. { 3 } else { 4 };
         let c = if matches!(c, 4 | 6) && tricky(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1), a.best.as_deref()) { 10 } else { c };
         (self.acc[i], self.cls[i]) = (Some(macc(loss)), Some(c));
