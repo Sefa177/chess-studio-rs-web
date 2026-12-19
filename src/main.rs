@@ -19,7 +19,7 @@ const DARK: Color32 = Color32::from_rgb(118, 150, 86);
 fn win_pct(cp: f64) -> f64 { 50.0 + 50.0 * (2.0 / (1.0 + (-0.00368208 * cp).exp()) - 1.0) }
 fn move_accuracy(win_loss: f64) -> f64 {
     let win_loss = win_loss.max(0.0);
-    let effective_loss = if win_loss < 6.5 { win_loss * 0.65 } else if win_loss >= 10.0 { win_loss * 1.25 } else { win_loss };
+    let effective_loss = if win_loss < 6.5 { win_loss * 0.65 } else if win_loss >= 10.0 { win_loss * 1.30 } else { win_loss };
     (103.1668 * (-0.04354 * effective_loss).exp() - 3.1669).clamp(5.0, 100.0)
 }
 fn caps2_accuracy(scores: &[f64]) -> Option<f64> {
@@ -385,7 +385,7 @@ impl App {
         let second_best_gap = a.cp2.map(|c2| bf - win_pct(c2 as f64 * sg));
         let c = if book { BOOK_CLASS }
             else if win_loss <= 5. && af >= 45. && sac(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1)) { 0 }
-            else if best && second_best_gap.is_some_and(|gap| gap >= 22.0) && bf < 85.0 && af >= 55.0
+            else if best && second_best_gap.is_some_and(|gap| gap >= 17.5) && bf < 85.0 && af >= 55.0
                 && !recapture && bd.legal_moves().len() > 2 { 1 }
             else if best || win_loss <= 0.5 { 2 }
             else if is_blunder(win_loss, cp_loss, playable) { 9 }
