@@ -355,7 +355,7 @@ impl App {
             else if loss <= 5. && af >= 45. && sac(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1)) { 0 }
             else if loss >= 20. { 9 }
             else if loss > 5. { match (loss >= 10., pl >= 10.) { (_, true) => 7, (true, _) => 8, _ => 6 } }
-            else if best && !recapture && bd.legal_moves().len() > 2 && af >= 55. && bf < 88. && a.cp2.map_or(false, |c2| bf - wp(c2 as f64 * sg) >= 22.) { 1 }
+            else if best && !recapture && bd.legal_moves().len() > 2 && af >= 55. && bf < 88. && a.cp2.map_or(false, |c2| bf - wp(c2 as f64 * sg) >= 16.5) { 1 }
             else if best { 2 } else if loss <= 2. { 3 } else { 4 };
         let c = if matches!(c, 4 | 6) && tricky(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1), a.best.as_deref()) { 10 } else { c };
         (self.acc[i], self.cls[i]) = (Some(macc(loss)), Some(c));
