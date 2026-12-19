@@ -2,12 +2,12 @@ mod engine;
 use engine::{An, Engine, Ev, Job};
 use eframe::egui::*;
 use pgn_reader::{BufferedReader, RawHeader, Skip, Visitor};
-use shakmaty::{fen::Fen, san::SanPlus, uci::UciMove as Uci, Board, CastlingMode, Chess, Color, EnPassantMode, Move, Piece, Position, Role, Square};
+use shakmaty::{fen::Fen, san::SanPlus, uci::UciMove as Uci, Bitboard, Board, CastlingMode, Chess, Color, EnPassantMode, FromSetup, Move, Piece, Position, Role, Square};
 use std::{str::FromStr, sync::mpsc::{channel, Receiver, Sender}};
 use wasm_bindgen::JsCast;
 
 const FONT: &[u8] = include_bytes!("../assets/DejaVuSans.ttf");
-const CLS: [(&str, Color32, &str); 10] = [("!!", Color32::from_rgb(27, 172, 166), "Brilliant"), ("!", Color32::from_rgb(92, 139, 176), "Great"), ("★", Color32::from_rgb(150, 188, 75), "Best"), ("👍", Color32::from_rgb(150, 188, 75), "Excellent"), ("✓", Color32::from_rgb(165, 183, 135), "Good"), ("📖", Color32::from_rgb(168, 136, 101), "Book"), ("?!", Color32::from_rgb(247, 198, 49), "Inaccuracy"), ("✗", Color32::from_rgb(238, 107, 85), "Miss"), ("?", Color32::from_rgb(229, 143, 42), "Mistake"), ("??", Color32::from_rgb(202, 52, 49), "Blunder")];
+const CLS: [(&str, Color32, &str); 11] = [("!!", Color32::from_rgb(27, 172, 166), "Brilliant"), ("!", Color32::from_rgb(92, 139, 176), "Great"), ("★", Color32::from_rgb(150, 188, 75), "Best"), ("👍", Color32::from_rgb(150, 188, 75), "Excellent"), ("✓", Color32::from_rgb(165, 183, 135), "Good"), ("📖", Color32::from_rgb(168, 136, 101), "Book"), ("?!", Color32::from_rgb(247, 198, 49), "Inaccuracy"), ("✗", Color32::from_rgb(238, 107, 85), "Miss"), ("?", Color32::from_rgb(229, 143, 42), "Mistake"), ("??", Color32::from_rgb(202, 52, 49), "Blunder"), ("!?", Color32::from_rgb(150, 100, 200), "Tricky")];
 const LIGHT: Color32 = Color32::from_rgb(238, 238, 210);
 const DARK: Color32 = Color32::from_rgb(118, 150, 86);
 
@@ -36,6 +36,30 @@ fn sac(pos: &Chess, m: &Move, prev: Option<Square>) -> bool {
     if matches!(m.role(), Role::Pawn | Role::King) || pr.is_some() || (prev == Some(t) && m.is_capture()) { return false }
     let Ok(n) = pos.clone().play(m) else { return false };
     see(&n, t) - m.capture().map_or(0, sv) >= 2
+}
+/// Chess.com "Tricky" threat: sacrifice, mate threat, or fork (check counts as a target). Retreats, promotions and recaptures never count.
+fn threat(pos: &Chess, m: &Move, prev: Option<Square>) -> bool {
+    let (f, t, pr) = ft(m);
+    let me = pos.turn();
+    let back = |s: Square| if me == Color::White { s.rank() as i32 } else { 7 - s.rank() as i32 };
+    if pr.is_some() || (prev == Some(t) && m.is_capture()) || (!m.is_capture() && back(t) < back(f)) { return false }
+    if sac(pos, m, prev) { return true }
+    let Ok(n) = pos.clone().play(m) else { return false };
+    let (b, occ) = (n.board(), n.board().occupied());
+    let hit = (b.attacks_from(t) & b.by_color(!me)).into_iter().filter(|&s| {
+        let r = b.role_at(s).unwrap();
+        r != Role::King && (sv(r) > sv(m.role()) || (b.attacks_to(s, !me, occ) & !Bitboard::from_square(s)).is_empty())
+    }).count();
+    if hit + n.is_check() as usize >= 2 { return true }
+    if n.is_check() || mate1(pos) { return false }
+    let mut st = n.into_setup(EnPassantMode::Legal);
+    (st.turn, st.ep_square) = (me, None);
+    Chess::from_setup(st, CastlingMode::Standard).is_ok_and(|s| mate1(&s))
+}
+fn mate1(p: &Chess) -> bool { p.legal_moves().iter().any(|x| p.clone().play(x).is_ok_and(|q| q.is_checkmate())) }
+/// Tricky: the move is a threat the engine's best move is not.
+fn tricky(pos: &Chess, m: &Move, prev: Option<Square>, best: Option<&str>) -> bool {
+    threat(pos, m, prev) && !best.and_then(|u| Uci::from_str(u).ok()).and_then(|u| u.to_move(pos).ok()).is_some_and(|b| threat(pos, &b, prev))
 }
 
 // ---------- sound ----------
@@ -119,7 +143,7 @@ fn to_pgn(start: &Chess, sans: &[String], result: &str, elo: [Option<i32>; 2], d
 fn takeback(boards: &[Chess], me: Color) -> Option<usize> { boards[..boards.len() - 1].iter().rposition(|p| p.turn() == me) }
 
 /// First Miss/Mistake/Blunder at or after `from`, wrapping around.
-fn next_mistake(cls: &[Option<usize>], from: usize) -> Option<usize> { (from..cls.len()).chain(0..from.min(cls.len())).find(|&i| cls[i].is_some_and(|c| c >= 7)) }
+fn next_mistake(cls: &[Option<usize>], from: usize) -> Option<usize> { (from..cls.len()).chain(0..from.min(cls.len())).find(|&i| cls[i].is_some_and(|c| (7..=9).contains(&c))) }
 
 // ---------- UI ----------
 fn glyph(r: Role) -> char { match r { Role::King => '♚', Role::Queen => '♛', Role::Rook => '♜', Role::Bishop => '♝', Role::Knight => '♞', Role::Pawn => '♟' } }
@@ -332,6 +356,7 @@ impl App {
             else if loss > 5. { match (loss >= 10., pl >= 10.) { (_, true) => 7, (true, _) => 8, _ => 6 } }
             else if best && a.cp2.map_or(false, |c2| bf < 90. && bf - wp(c2 as f64 * sg) >= 12.) { 1 }
             else if best { 2 } else if loss <= 2. { 3 } else { 4 };
+        let c = if matches!(c, 4 | 6) && tricky(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1), a.best.as_deref()) { 10 } else { c };
         (self.acc[i], self.cls[i]) = (Some(macc(loss)), Some(c));
     }
     /// Win-chance graph; click or drag to jump to a move.
