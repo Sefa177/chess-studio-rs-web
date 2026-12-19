@@ -31,7 +31,7 @@ fn caps2_accuracy(scores: &[f64]) -> Option<f64> {
     Some(0.50 * arithmetic_mean + 0.50 * power_mean)
 }
 fn is_blunder(win_loss: f64, cp_loss: f64, playable: bool) -> bool {
-    win_loss >= 20.0 || playable && cp_loss >= 250.0
+    win_loss >= 28.0 || playable && cp_loss >= 250.0
 }
 fn is_mistake(win_loss: f64, cp_loss: f64, playable: bool) -> bool {
     win_loss >= 10.0 || playable && cp_loss >= 120.0
@@ -385,14 +385,17 @@ impl App {
         let second_best_gap = a.cp2.map(|c2| bf - win_pct(c2 as f64 * sg));
         let c = if book { BOOK_CLASS }
             else if win_loss <= 5. && af >= 45. && sac(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1)) { 0 }
-            else if best && second_best_gap.is_some_and(|gap| gap >= 15.0) && bf < 93.0 && af >= 55.0
+            else if best && second_best_gap.is_some_and(|gap| gap >= 16.8) && bf < 93.0 && af >= 55.0
                 && !recapture && bd.legal_moves().len() > 2 { 1 }
-            else if best || win_loss <= 0.5 { 2 }
+            else if best || win_loss <= 0.15 { 2 }
             else if is_blunder(win_loss, cp_loss, playable) { 9 }
-            else if is_mistake(win_loss, cp_loss, playable) || win_loss > 5. {
-                match (is_mistake(win_loss, cp_loss, playable), previous_mistake) { (_, true) => 7, (true, _) => 8, _ => 6 }
+            else if is_mistake(win_loss, cp_loss, playable) {
+                if previous_mistake { 7 } else { 8 }
             }
-            else if win_loss <= 2. { 3 } else { 4 };
+            else if win_loss <= 3.8 { 3 }
+            else if win_loss <= 6.5 { 4 }
+            else if win_loss <= 10.0 { if previous_mistake { 7 } else { 6 } }
+            else { 8 };
         let c = if matches!(c, 4 | 6) && tricky(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1), a.best.as_deref()) { 10 } else { c };
         (self.acc[i], self.cls[i]) = (Some(if c == BOOK_CLASS { 100.0 } else { move_accuracy(win_loss) }), Some(c));
     }
