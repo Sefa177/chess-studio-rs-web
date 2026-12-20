@@ -6,8 +6,8 @@ use eframe::egui::*;
 use engine::{An, Engine, Ev, Job};
 use pgn_reader::{BufferedReader, RawHeader, Skip, Visitor};
 use review::{
-    classify_move, game_accuracy, material_value, opening_for_game, player_win_pct, win_pct,
-    MoveAccuracy, MoveScore, CLASS_COUNT, REVIEW_CONFIG,
+    classify_move, game_accuracy, material_value, opening_for_game, win_pct,
+    MoveScore, CLASS_COUNT, REVIEW_CONFIG,
 };
 use shakmaty::{
     fen::Fen, san::SanPlus, uci::UciMove as Uci, Board, CastlingMode, Chess, Color, EnPassantMode,
@@ -760,15 +760,15 @@ impl App {
         }
         self.prog = 0;
         self.review_cancelled = false;
-        let depth = if self.deep {
-            REVIEW_CONFIG.deep_depth
+        let nodes = if self.deep {
+            REVIEW_CONFIG.deep_nodes
         } else {
-            REVIEW_CONFIG.quick_depth
+            REVIEW_CONFIG.quick_nodes
         };
         self.eng.send(Job::Review(
             self.gen,
             self.boards.iter().map(fen).collect(),
-            depth,
+            nodes,
         ));
     }
     fn cancel_review(&mut self) {
@@ -866,16 +866,17 @@ impl App {
         }
     }
     fn accu(&self, c: Color) -> Option<f64> {
-        let scores: Vec<MoveAccuracy> = (0..self.acc.len())
-            .filter(|&i| self.boards[i].turn() == c)
-            .filter_map(|i| {
-                Some(MoveAccuracy {
-                    accuracy: self.acc[i]?,
-                    win_pct: player_win_pct(f64::from(self.an.get(i + 1)?.as_ref()?.cp), c),
-                })
-            })
+        let wins: Vec<f64> = self
+            .an
+            .iter()
+            .map_while(|a| a.as_ref().map(|a| win_pct(f64::from(a.cp))))
             .collect();
-        game_accuracy(&scores)
+        game_accuracy(
+            &wins,
+            &self.acc,
+            self.boards[0].turn() == Color::White,
+            c == Color::White,
+        )
     }
     fn set_ply(&mut self, n: usize) {
         let n = n.min(self.mv.len());

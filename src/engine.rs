@@ -16,7 +16,7 @@ pub struct An {
 pub enum Job {
     Eval(u64, String),
     Play(u64, String, i32),
-    Review(u64, Vec<String>, u32),
+    Review(u64, Vec<String>, u64),
 }
 pub enum Ev {
     Ready(String),
@@ -29,7 +29,7 @@ pub enum Ev {
 enum Kind {
     Eval,
     Play(i32),
-    Review(usize, u32),
+    Review(usize, u64),
 }
 struct Task {
     gen: u64,
@@ -123,12 +123,12 @@ impl Engine {
                 fen,
                 kind: Kind::Play(elo),
             }),
-            Job::Review(gen, fens, depth) => {
+            Job::Review(gen, fens, nodes) => {
                 self.queue
                     .extend(fens.into_iter().enumerate().map(|(i, fen)| Task {
                         gen,
                         fen,
-                        kind: Kind::Review(i, depth),
+                        kind: Kind::Review(i, nodes),
                     }))
             }
         }
@@ -267,15 +267,10 @@ impl Engine {
                 }
                 continue;
             }
-            let (limit, mpv, depth, ms) = match task.kind {
-                Kind::Play(_) => (true, 1, 18, 1000),
-                Kind::Eval => (false, 1, 18, 1000),
-                Kind::Review(_, depth) => (
-                    false,
-                    REVIEW_CONFIG.multipv,
-                    depth,
-                    if depth <= 14 { 500 } else { 2500 },
-                ),
+            let (limit, mpv, go) = match task.kind {
+                Kind::Play(_) => (true, 1, "movetime 1000".to_string()),
+                Kind::Eval => (false, 1, "depth 18 movetime 1000".to_string()),
+                Kind::Review(_, nodes) => (false, REVIEW_CONFIG.multipv, format!("nodes {nodes}")),
             };
             self.tx(&format!("setoption name UCI_LimitStrength value {limit}"));
             if let Kind::Play(elo) = task.kind {
@@ -283,11 +278,7 @@ impl Engine {
             }
             self.tx(&format!("setoption name MultiPV value {mpv}"));
             self.tx(&format!("position fen {}", task.fen));
-            self.tx(&if limit {
-                format!("go movetime {ms}")
-            } else {
-                format!("go depth {depth} movetime {ms}")
-            });
+            self.tx(&format!("go {go}"));
             let sign = if pos.turn() == Color::White { 1 } else { -1 };
             self.busy = Some(Search {
                 task,

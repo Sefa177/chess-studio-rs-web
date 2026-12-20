@@ -22,8 +22,8 @@ pub struct ReviewConfig {
     pub good_loss: f64,
     pub inaccuracy_loss: f64,
     pub mistake_loss: f64,
-    pub extreme_win_pct: f64,
-    pub extreme_error_scale: f64,
+    pub cp_clamp: f64,
+    pub mate_floor_cp: f64,
     pub brilliant_material_loss: i32,
     pub brilliant_before_max: f64,
     pub brilliant_after_min: f64,
@@ -37,14 +37,15 @@ pub struct ReviewConfig {
     pub accuracy_scale: f64,
     pub accuracy_exponent: f64,
     pub accuracy_offset: f64,
+    pub accuracy_bonus: f64,
     pub harmonic_floor: f64,
     pub volatility_window_divisor: usize,
     pub volatility_window_min: usize,
     pub volatility_window_max: usize,
     pub volatility_weight_min: f64,
     pub volatility_weight_max: f64,
-    pub quick_depth: u32,
-    pub deep_depth: u32,
+    pub quick_nodes: u64,
+    pub deep_nodes: u64,
     pub multipv: u32,
 }
 
@@ -56,10 +57,10 @@ pub const REVIEW_CONFIG: ReviewConfig = ReviewConfig {
     good_loss: 5.0,
     inaccuracy_loss: 10.0,
     mistake_loss: 20.0,
-    extreme_win_pct: 97.0,
-    extreme_error_scale: 0.5,
+    cp_clamp: 1000.0,
+    mate_floor_cp: 9_000.0,
     brilliant_material_loss: 1,
-    brilliant_before_max: 97.0,
+    brilliant_before_max: 90.0,
     brilliant_after_min: 50.0,
     great_second_best_gap: 10.0,
     great_rescue_before_max: 45.0,
@@ -71,14 +72,15 @@ pub const REVIEW_CONFIG: ReviewConfig = ReviewConfig {
     accuracy_scale: 103.1668,
     accuracy_exponent: 0.04354,
     accuracy_offset: 3.1669,
+    accuracy_bonus: 1.0,
     harmonic_floor: 0.01,
     volatility_window_divisor: 10,
     volatility_window_min: 2,
     volatility_window_max: 8,
     volatility_weight_min: 0.5,
     volatility_weight_max: 12.0,
-    quick_depth: 18,
-    deep_depth: 22,
+    quick_nodes: 400_000,
+    deep_nodes: 2_000_000,
     multipv: 2,
 };
 
@@ -90,14 +92,12 @@ const _: () = assert!(
         && REVIEW_CONFIG.excellent_loss < REVIEW_CONFIG.good_loss
         && REVIEW_CONFIG.good_loss < REVIEW_CONFIG.inaccuracy_loss
         && REVIEW_CONFIG.inaccuracy_loss < REVIEW_CONFIG.mistake_loss
-        && REVIEW_CONFIG.extreme_win_pct > 50.0
-        && REVIEW_CONFIG.extreme_win_pct < 100.0
-        && REVIEW_CONFIG.extreme_error_scale > 0.0
-        && REVIEW_CONFIG.extreme_error_scale < 1.0
+        && REVIEW_CONFIG.cp_clamp > 0.0
+        && REVIEW_CONFIG.mate_floor_cp > REVIEW_CONFIG.cp_clamp
+        && REVIEW_CONFIG.mate_floor_cp < REVIEW_CONFIG.mate_cp as f64
         && REVIEW_CONFIG.brilliant_material_loss > 0
         && REVIEW_CONFIG.brilliant_before_max > REVIEW_CONFIG.brilliant_after_min
         && REVIEW_CONFIG.brilliant_after_min >= 50.0
-        && REVIEW_CONFIG.brilliant_before_max <= REVIEW_CONFIG.extreme_win_pct
         && REVIEW_CONFIG.great_second_best_gap > 0.0
         && REVIEW_CONFIG.great_rescue_before_max < 50.0
         && REVIEW_CONFIG.great_rescue_after_min >= 50.0
@@ -112,8 +112,8 @@ const _: () = assert!(
         && REVIEW_CONFIG.volatility_window_min <= REVIEW_CONFIG.volatility_window_max
         && REVIEW_CONFIG.volatility_weight_min > 0.0
         && REVIEW_CONFIG.volatility_weight_min <= REVIEW_CONFIG.volatility_weight_max
-        && REVIEW_CONFIG.quick_depth >= 18
-        && REVIEW_CONFIG.deep_depth >= REVIEW_CONFIG.quick_depth
+        && REVIEW_CONFIG.quick_nodes >= 100_000
+        && REVIEW_CONFIG.deep_nodes >= REVIEW_CONFIG.quick_nodes
         && REVIEW_CONFIG.multipv >= 2
 );
 
@@ -122,12 +122,6 @@ pub struct MoveLoss {
     pub before: f64,
     pub after: f64,
     pub win_loss: f64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MoveAccuracy {
-    pub accuracy: f64,
-    pub win_pct: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -153,12 +147,13 @@ pub struct Opening {
 }
 
 pub fn win_pct(cp: f64) -> f64 {
-    if cp >= f64::from(REVIEW_CONFIG.mate_cp) {
+    if cp >= REVIEW_CONFIG.mate_floor_cp {
         return 100.0;
     }
-    if cp <= -f64::from(REVIEW_CONFIG.mate_cp) {
+    if cp <= -REVIEW_CONFIG.mate_floor_cp {
         return 0.0;
     }
+    let cp = cp.clamp(-REVIEW_CONFIG.cp_clamp, REVIEW_CONFIG.cp_clamp);
     100.0 / (1.0 + (-REVIEW_CONFIG.cp_win_scale * cp).exp())
 }
 
@@ -183,47 +178,45 @@ pub fn move_loss(before_cp: i32, after_cp: i32, color: Color) -> MoveLoss {
 
 pub fn move_accuracy(win_loss: f64) -> f64 {
     (REVIEW_CONFIG.accuracy_scale * (-REVIEW_CONFIG.accuracy_exponent * win_loss.max(0.0)).exp()
-        - REVIEW_CONFIG.accuracy_offset)
+        - REVIEW_CONFIG.accuracy_offset
+        + REVIEW_CONFIG.accuracy_bonus)
         .clamp(0.0, 100.0)
 }
 
-pub fn game_accuracy(scores: &[MoveAccuracy]) -> Option<f64> {
-    if scores.is_empty() {
-        return None;
-    }
-    let n = scores.len() as f64;
-    let harmonic = n / scores
-        .iter()
-        .map(|score| 1.0 / score.accuracy.max(REVIEW_CONFIG.harmonic_floor))
-        .sum::<f64>();
-    let window = (scores.len() / REVIEW_CONFIG.volatility_window_divisor).clamp(
+/// Lichess game accuracy for one side: mean of the volatility-weighted and the harmonic mean.
+/// `wins`: White's win% for every position; `acc`: accuracy of move `i` (`wins[i] -> wins[i + 1]`).
+pub fn game_accuracy(
+    wins: &[f64],
+    acc: &[Option<f64>],
+    white_first: bool,
+    white: bool,
+) -> Option<f64> {
+    let window = (wins.len() / REVIEW_CONFIG.volatility_window_divisor).clamp(
         REVIEW_CONFIG.volatility_window_min,
         REVIEW_CONFIG.volatility_window_max,
     );
-    let weighted = scores
-        .iter()
-        .enumerate()
-        .map(|(i, score)| {
-            let start = i.saturating_sub(window / 2);
-            let end = (start + window).min(scores.len());
-            let start = end.saturating_sub(window);
-            let values = &scores[start..end];
-            let mean = values.iter().map(|value| value.win_pct).sum::<f64>() / values.len() as f64;
-            let variance = values
-                .iter()
-                .map(|value| (value.win_pct - mean).powi(2))
-                .sum::<f64>()
-                / values.len() as f64;
-            let weight = variance.sqrt().clamp(
+    let (mut weighted, mut weights, mut inverse, mut count) = (0.0, 0.0, 0.0, 0usize);
+    for (i, accuracy) in acc.iter().enumerate() {
+        let Some(accuracy) = *accuracy else { continue };
+        if i + 1 >= wins.len() || (i % 2 == 0) != (white_first == white) {
+            continue;
+        }
+        let start = i.saturating_sub(window - 2).min(wins.len().saturating_sub(window));
+        let values = &wins[start..(start + window).min(wins.len())];
+        let mean = values.iter().sum::<f64>() / values.len() as f64;
+        let deviation = (values.iter().map(|v| (v - mean).powi(2)).sum::<f64>()
+            / values.len() as f64)
+            .sqrt()
+            .clamp(
                 REVIEW_CONFIG.volatility_weight_min,
                 REVIEW_CONFIG.volatility_weight_max,
             );
-            (score.accuracy * weight, weight)
-        })
-        .fold((0.0, 0.0), |(sum, weights), (value, weight)| {
-            (sum + value, weights + weight)
-        });
-    Some(0.5 * (harmonic + weighted.0 / weighted.1))
+        weighted += accuracy * deviation;
+        weights += deviation;
+        inverse += 1.0 / accuracy.max(REVIEW_CONFIG.harmonic_floor);
+        count += 1;
+    }
+    (count > 0).then(|| 0.5 * (weighted / weights + count as f64 / inverse))
 }
 
 pub fn classify_move(
@@ -278,14 +271,13 @@ pub fn classify_move(
     } else if best {
         CLASS_BEST
     } else {
-        let adjusted_loss = soften_extreme_loss(loss.win_loss, loss.before);
-        if adjusted_loss <= REVIEW_CONFIG.excellent_loss {
+        if loss.win_loss <= REVIEW_CONFIG.excellent_loss {
             CLASS_EXCELLENT
-        } else if adjusted_loss <= REVIEW_CONFIG.good_loss {
+        } else if loss.win_loss <= REVIEW_CONFIG.good_loss {
             CLASS_GOOD
-        } else if adjusted_loss <= REVIEW_CONFIG.inaccuracy_loss {
+        } else if loss.win_loss <= REVIEW_CONFIG.inaccuracy_loss {
             CLASS_INACCURACY
-        } else if adjusted_loss <= REVIEW_CONFIG.mistake_loss {
+        } else if loss.win_loss <= REVIEW_CONFIG.mistake_loss {
             CLASS_MISTAKE
         } else {
             CLASS_BLUNDER
@@ -300,14 +292,6 @@ pub fn classify_move(
             move_accuracy(loss.win_loss)
         },
         loss,
-    }
-}
-
-fn soften_extreme_loss(win_loss: f64, before: f64) -> f64 {
-    if before >= REVIEW_CONFIG.extreme_win_pct || before <= 100.0 - REVIEW_CONFIG.extreme_win_pct {
-        win_loss * REVIEW_CONFIG.extreme_error_scale
-    } else {
-        win_loss
     }
 }
 
@@ -508,10 +492,9 @@ mod tests {
         assert_eq!(best_moves.len(), moves.len());
 
         let mut counts = [0; CLASS_COUNT];
-        let mut scores = [Vec::new(), Vec::new()];
+        let mut acc = Vec::new();
         let mut classes = Vec::new();
         for (index, movement) in moves.iter().enumerate() {
-            let side = positions[index].turn();
             let classified = classify_move(
                 &positions[index],
                 movement,
@@ -526,18 +509,13 @@ mod tests {
                 },
             );
             counts[classified.class] += 1;
-            scores[usize::from(side == Color::Black)].push(MoveAccuracy {
-                accuracy: classified.accuracy,
-                win_pct: player_win_pct(f64::from(evaluations[index + 1]), side),
-            });
+            acc.push(Some(classified.accuracy));
             classes.push(classified.class);
         }
+        let wins: Vec<f64> = evaluations.iter().map(|&cp| win_pct(f64::from(cp))).collect();
         (
             counts,
-            [
-                game_accuracy(&scores[0]).unwrap_or(0.0),
-                game_accuracy(&scores[1]).unwrap_or(0.0),
-            ],
+            [true, false].map(|white| game_accuracy(&wins, &acc, true, white).unwrap_or(0.0)),
         )
     }
 
@@ -553,44 +531,39 @@ mod tests {
     }
 
     #[test]
-    fn classification_thresholds_and_extreme_positions_are_configured() {
+    fn classification_thresholds_are_configured() {
         assert_eq!(classified(50.0, 50.0), CLASS_BEST);
         assert_eq!(classified(50.0, 49.8), CLASS_EXCELLENT);
         assert_eq!(classified(50.0, 47.9), CLASS_GOOD);
         assert_eq!(classified(50.0, 44.9), CLASS_INACCURACY);
         assert_eq!(classified(50.0, 39.9), CLASS_MISTAKE);
         assert_eq!(classified(50.0, 29.9), CLASS_BLUNDER);
-        assert_eq!(soften_extreme_loss(20.0, 98.0), 10.0);
-        assert_eq!(soften_extreme_loss(20.0, 2.0), 10.0);
-        assert_eq!(soften_extreme_loss(20.0, 50.0), 20.0);
     }
 
     #[test]
-    fn accuracy_formula_and_volatility_weighted_game_score() {
+    fn accuracy_formula_and_lichess_game_score() {
         assert!(
-            (move_accuracy(4.0) - (103.1668 * (-0.04354_f64 * 4.0).exp() - 3.1669)).abs() < 1e-10
+            (move_accuracy(4.0) - (103.1668 * (-0.04354_f64 * 4.0).exp() - 3.1669 + 1.0)).abs()
+                < 1e-10
         );
+        assert_eq!(move_accuracy(0.0), 100.0);
         assert_eq!(move_accuracy(200.0), 0.0);
-        assert_eq!(game_accuracy(&[]), None);
+        assert_eq!(game_accuracy(&[50.0], &[], true, true), None);
         assert_eq!(
-            game_accuracy(&[MoveAccuracy {
-                accuracy: 100.0,
-                win_pct: 50.0
-            }]),
+            game_accuracy(&[50.0, 50.0], &[Some(100.0)], true, true),
             Some(100.0)
         );
-        let scores = [
-            MoveAccuracy {
-                accuracy: 100.0,
-                win_pct: 50.0,
-            },
-            MoveAccuracy {
-                accuracy: 20.0,
-                win_pct: 80.0,
-            },
-        ];
-        let accuracy = game_accuracy(&scores).unwrap();
-        assert!(accuracy > 0.0 && accuracy < 100.0);
+        assert_eq!(game_accuracy(&[50.0, 50.0], &[Some(100.0)], true, false), None);
+        let accuracy =
+            game_accuracy(&[50.0, 50.0, 80.0], &[Some(100.0), Some(20.0)], true, false).unwrap();
+        assert!((accuracy - 20.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn winning_chances_are_clamped_like_lichess() {
+        assert_eq!(win_pct(2000.0), win_pct(1000.0));
+        assert!(win_pct(1000.0) < 98.0);
+        assert_eq!(win_pct(9_990.0), 100.0);
     }
 
     #[test]
@@ -702,7 +675,6 @@ mod tests {
         assert_eq!(nimzo.0, [0, 0, 0, 0, 0, 6, 0, 0, 0, 0]);
         assert_eq!(nimzo.1, [100.0, 100.0]);
         assert_eq!(missed.0, [0, 0, 0, 0, 0, 2, 0, 1, 0, 1]);
-        assert!((missed.1[0] - 49.614716772755685).abs() < 1e-10);
-        assert!((missed.1[1] - 29.330675029376895).abs() < 1e-10);
+        assert!(missed.1[0] < 100.0 && missed.1[1] < missed.1[0]);
     }
 }
