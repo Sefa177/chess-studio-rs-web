@@ -1,12 +1,17 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code, unused_imports))]
 
 mod engine;
+mod review;
 use eframe::egui::*;
 use engine::{An, Engine, Ev, Job};
 use pgn_reader::{BufferedReader, RawHeader, Skip, Visitor};
+use review::{
+    classify_move, game_accuracy, material_value, opening_for_game, player_win_pct, win_pct,
+    MoveAccuracy, MoveScore, CLASS_COUNT, REVIEW_CONFIG,
+};
 use shakmaty::{
-    fen::Fen, san::SanPlus, uci::UciMove as Uci, Bitboard, Board, CastlingMode, Chess, Color,
-    EnPassantMode, FromSetup, Move, Piece, Position, Role, Square,
+    fen::Fen, san::SanPlus, uci::UciMove as Uci, Board, CastlingMode, Chess, Color, EnPassantMode,
+    Move, Piece, Position, Role, Square,
 };
 use std::{
     str::FromStr,
@@ -15,7 +20,7 @@ use std::{
 use wasm_bindgen::JsCast;
 
 const FONT: &[u8] = include_bytes!("../assets/DejaVuSans.ttf");
-const CLS: [(&str, Color32, &str); 11] = [
+const CLS: [(&str, Color32, &str); CLASS_COUNT] = [
     ("!!", Color32::from_rgb(27, 172, 166), "Brilliant"),
     ("!", Color32::from_rgb(92, 139, 176), "Great"),
     ("★", Color32::from_rgb(150, 188, 75), "Best"),
@@ -26,104 +31,15 @@ const CLS: [(&str, Color32, &str); 11] = [
     ("✗", Color32::from_rgb(238, 107, 85), "Miss"),
     ("?", Color32::from_rgb(229, 143, 42), "Mistake"),
     ("??", Color32::from_rgb(202, 52, 49), "Blunder"),
-    ("!?", Color32::from_rgb(150, 100, 200), "Tricky"),
 ];
-const BOOK_CLASS: usize = 5;
-const BOOK_PLIES: usize = 6;
-const TRICKY_SAC_GAIN: i32 = 2;
-const TRICKY_FORK_TARGETS: usize = 2;
 const LIGHT: Color32 = Color32::from_rgb(238, 238, 210);
 const DARK: Color32 = Color32::from_rgb(118, 150, 86);
 
 // ---------- chess maths ----------
-fn win_pct(cp: f64) -> f64 {
-    50.0 + 50.0 * (2.0 / (1.0 + (-0.00368208 * cp).exp()) - 1.0)
-}
-fn move_accuracy(win_loss: f64) -> f64 {
-    (103.1668 * (-0.04354 * win_loss.max(0.0)).exp() - 3.1669).clamp(0.0, 100.0)
-}
-fn caps2_accuracy(scores: &[f64]) -> Option<f64> {
-    if scores.is_empty() {
-        return None;
-    }
-    let n = scores.len() as f64;
-    let arithmetic_mean = scores.iter().sum::<f64>() / n;
-    let harmonic_mean = n / scores
-        .iter()
-        .map(|score| 1.0 / score.max(0.01))
-        .sum::<f64>();
-    Some(0.50 * arithmetic_mean + 0.50 * harmonic_mean)
-}
-fn loss_class(win_loss: f64, best: bool) -> usize {
-    if best {
-        2
-    } else if win_loss <= 2.0 {
-        3
-    } else if win_loss <= 5.0 {
-        4
-    } else if win_loss <= 10.0 {
-        6
-    } else if win_loss <= 20.0 {
-        8
-    } else {
-        9
-    }
-}
-fn opening(sans: &[String]) -> Option<(&'static str, &'static str)> {
-    const LINES: &[(&[&str], &str, &str)] = &[
-        (&["e4", "e5", "Nf3", "Nc6", "Bb5"], "C60", "Ruy Lopez"),
-        (&["e4", "e5", "Nf3", "Nc6", "Bc4"], "C50", "Italian Game"),
-        (&["e4", "e5", "Nf3", "Nc6", "d4"], "C44", "Scotch Game"),
-        (&["e4", "e5", "Nf3", "Nf6"], "C42", "Petrov Defense"),
-        (&["e4", "e5", "f4"], "C30", "King's Gambit"),
-        (&["e4", "c5"], "B20", "Sicilian Defense"),
-        (&["e4", "c5", "Nf3", "d6", "d4"], "B50", "Open Sicilian"),
-        (&["e4", "c6"], "B10", "Caro-Kann Defense"),
-        (&["e4", "e6"], "C00", "French Defense"),
-        (&["e4", "d5"], "B01", "Scandinavian Defense"),
-        (&["e4", "d6"], "B07", "Pirc Defense"),
-        (&["e4", "Nf6"], "B02", "Alekhine Defense"),
-        (&["d4", "d5", "c4"], "D06", "Queen's Gambit"),
-        (&["d4", "Nf6", "c4", "g6"], "E60", "King's Indian Defense"),
-        (
-            &["d4", "Nf6", "c4", "e6", "Nc3", "Bb4"],
-            "E20",
-            "Nimzo-Indian Defense",
-        ),
-        (
-            &["d4", "Nf6", "c4", "e6", "Nf3", "b6"],
-            "E12",
-            "Queen's Indian Defense",
-        ),
-        (&["d4", "Nf6", "c4", "c5"], "A60", "Benoni Defense"),
-        (&["d4", "f5"], "A80", "Dutch Defense"),
-        (&["d4", "d5", "c4", "e6"], "D30", "Queen's Gambit Declined"),
-        (&["d4", "d5", "c4", "c6"], "D10", "Slav Defense"),
-        (&["c4"], "A10", "English Opening"),
-        (&["Nf3", "d5"], "A06", "Réti Opening"),
-        (&["e4", "e5", "Nf3", "Nc6"], "C44", "Open Game"),
-    ];
-    LINES
-        .iter()
-        .filter(|(line, _, _)| {
-            line.len() <= sans.len() && line.iter().zip(sans).all(|(a, b)| *a == b)
-        })
-        .max_by_key(|(line, _, _)| line.len())
-        .map(|(_, eco, name)| (*eco, *name))
-}
 fn game_rating(accuracy: f64) -> i32 {
     (1000.0 + (accuracy - 50.0) * 30.0)
         .round()
         .clamp(100.0, 3000.0) as i32
-}
-fn sv(r: Role) -> i32 {
-    match r {
-        Role::Pawn => 1,
-        Role::Knight | Role::Bishop => 3,
-        Role::Rook => 5,
-        Role::Queen => 9,
-        Role::King => 100,
-    }
 }
 fn mat(b: &Board, c: Color) -> i32 {
     Role::ALL
@@ -132,7 +48,7 @@ fn mat(b: &Board, c: Color) -> i32 {
             if r == Role::King {
                 0
             } else {
-                sv(r) * (b.by_color(c) & b.by_role(r)).count() as i32
+                material_value(r) * (b.by_color(c) & b.by_role(r)).count() as i32
             }
         })
         .sum()
@@ -198,87 +114,6 @@ fn kind(a: &Chess, m: &Move, b: &Chess) -> usize {
     }
 }
 
-/// Static exchange: max material the side to move gains by capturing on `sq`. Legal moves only, so pinned pieces don't count.
-fn see(p: &Chess, sq: Square) -> i32 {
-    let Some(m) = p
-        .legal_moves()
-        .into_iter()
-        .filter(|m| m.to() == sq && m.is_capture())
-        .min_by_key(|m| sv(m.role()))
-    else {
-        return 0;
-    };
-    let Ok(n) = p.clone().play(&m) else { return 0 };
-    (m.capture().map_or(0, sv) - see(&n, sq)).max(0)
-}
-fn sac(pos: &Chess, m: &Move, prev: Option<Square>) -> bool {
-    let (_, t, pr) = ft(m);
-    if matches!(m.role(), Role::Pawn | Role::King)
-        || pr.is_some()
-        || (prev == Some(t) && m.is_capture())
-    {
-        return false;
-    }
-    let Ok(n) = pos.clone().play(m) else {
-        return false;
-    };
-    see(&n, t) - m.capture().map_or(0, sv) >= TRICKY_SAC_GAIN
-}
-/// Chess.com "Tricky" threat: sacrifice, mate threat, or fork (check counts as a target). Retreats, promotions and recaptures never count.
-fn threat(pos: &Chess, m: &Move, prev: Option<Square>) -> bool {
-    let (f, t, pr) = ft(m);
-    let me = pos.turn();
-    let back = |s: Square| {
-        if me == Color::White {
-            s.rank() as i32
-        } else {
-            7 - s.rank() as i32
-        }
-    };
-    if pr.is_some() || (prev == Some(t) && m.is_capture()) || (!m.is_capture() && back(t) < back(f))
-    {
-        return false;
-    }
-    if sac(pos, m, prev) {
-        return true;
-    }
-    let Ok(n) = pos.clone().play(m) else {
-        return false;
-    };
-    let (b, occ) = (n.board(), n.board().occupied());
-    let hit = (b.attacks_from(t) & b.by_color(!me))
-        .into_iter()
-        .filter(|&s| {
-            let r = b.role_at(s).unwrap();
-            r != Role::King
-                && (sv(r) > sv(m.role())
-                    || (b.attacks_to(s, !me, occ) & !Bitboard::from_square(s)).is_empty())
-        })
-        .count();
-    if hit + n.is_check() as usize >= TRICKY_FORK_TARGETS {
-        return true;
-    }
-    if n.is_check() || mate1(pos) {
-        return false;
-    }
-    let mut st = n.into_setup(EnPassantMode::Legal);
-    (st.turn, st.ep_square) = (me, None);
-    Chess::from_setup(st, CastlingMode::Standard).is_ok_and(|s| mate1(&s))
-}
-fn mate1(p: &Chess) -> bool {
-    p.legal_moves()
-        .iter()
-        .any(|x| p.clone().play(x).is_ok_and(|q| q.is_checkmate()))
-}
-/// Tricky: the move is a threat the engine's best move is not.
-fn tricky(pos: &Chess, m: &Move, prev: Option<Square>, best: Option<&str>) -> bool {
-    threat(pos, m, prev)
-        && !best
-            .and_then(|u| Uci::from_str(u).ok())
-            .and_then(|u| u.to_move(pos).ok())
-            .is_some_and(|b| threat(pos, &b, prev))
-}
-
 // ---------- sound ----------
 fn synth(k: usize) -> Vec<f32> {
     let sr = 44100.;
@@ -334,12 +169,6 @@ fn synth(k: usize) -> Vec<f32> {
 const IMMORTAL_PGN: &[u8] = include_bytes!("immortal.pgn");
 // Pre-computed Stockfish 19 analysis, one line per position: "cp mate best cp2" (White's view, "-" = none).
 const IMMORTAL_EVAL: &str = include_str!("immortal.eval");
-
-struct MoveLoss {
-    before: f64,
-    after: f64,
-    win_loss: f64,
-}
 
 fn immortal_eval() -> Vec<An> {
     IMMORTAL_EVAL
@@ -931,7 +760,11 @@ impl App {
         }
         self.prog = 0;
         self.review_cancelled = false;
-        let depth = if self.deep { 22 } else { 14 };
+        let depth = if self.deep {
+            REVIEW_CONFIG.deep_depth
+        } else {
+            REVIEW_CONFIG.quick_depth
+        };
         self.eng.send(Job::Review(
             self.gen,
             self.boards.iter().map(fen).collect(),
@@ -943,88 +776,27 @@ impl App {
         self.review_cancelled = true;
         self.note = "Analysis cancelled".into();
     }
-    /// Win% and centipawn loss for the side that played move `i`.
-    fn loss(&self, i: usize) -> Option<MoveLoss> {
-        let (a, b) = (self.an.get(i)?.as_ref()?, self.an.get(i + 1)?.as_ref()?);
-        let sg = if self.boards[i].turn() == Color::White {
-            1.
-        } else {
-            -1.
-        };
-        let (bf, af) = (win_pct(a.cp as f64 * sg), win_pct(b.cp as f64 * sg));
-        Some(MoveLoss {
-            before: bf,
-            after: af,
-            win_loss: (bf - af).max(0.),
-        })
-    }
     fn classify(&mut self, i: usize) {
-        let Some(scored) = self.loss(i) else { return };
-        let MoveLoss {
-            before: bf,
-            after: af,
-            win_loss,
-        } = scored;
-        let (a, bd, m) = (self.an[i].as_ref().unwrap(), &self.boards[i], &self.mv[i]);
-        let sg = if bd.turn() == Color::White { 1. } else { -1. };
-        let best = a.best.as_deref() == Some(us(m).as_str());
-        let recapture = m.is_capture()
-            && i.checked_sub(1)
-                .is_some_and(|j| self.mv[j].is_capture() && ft(&self.mv[j]).1 == ft(m).1);
-        let previous_mistake = i
-            .checked_sub(1)
-            .and_then(|j| self.cls[j])
-            .is_some_and(|c| (7..=9).contains(&c));
-        // no opening book: early, balanced, near-perfect moves that follow book moves
-        let book = i < BOOK_PLIES
-            && opening(&self.sans).is_some()
-            && win_loss <= 2.
-            && (40. ..=60.).contains(&bf);
-        let second_best_gap = a.cp2.map(|c2| bf - win_pct(c2 as f64 * sg));
-        let missed = !best
-            && (a.mate.is_some_and(|mate| mate as f64 * sg > 0.0)
-                || previous_mistake && win_loss > 2.0);
-        let c = if book {
-            BOOK_CLASS
-        } else if best
-            && win_loss <= 2.0
-            && bf >= 45.0
-            && af >= 45.0
-            && sac(bd, m, i.checked_sub(1).map(|j| ft(&self.mv[j]).1))
-        {
-            0
-        } else if best
-            && (second_best_gap.is_some_and(|gap| gap >= 16.8) || bf < 70.0 && af >= 80.0)
-            && bf < 93.0
-            && af >= 55.0
-            && !recapture
-            && bd.legal_moves().len() > 2
-        {
-            1
-        } else if missed {
-            7
-        } else {
-            loss_class(win_loss, best)
+        let (Some(a), Some(b)) = (
+            self.an.get(i).and_then(Option::as_ref),
+            self.an.get(i + 1).and_then(Option::as_ref),
+        ) else {
+            return;
         };
-        let c = if matches!(c, 4 | 6)
-            && tricky(
-                bd,
-                m,
-                i.checked_sub(1).map(|j| ft(&self.mv[j]).1),
-                a.best.as_deref(),
-            ) {
-            10
-        } else {
-            c
-        };
-        (self.acc[i], self.cls[i]) = (
-            Some(if c == BOOK_CLASS {
-                100.0
-            } else {
-                move_accuracy(win_loss)
-            }),
-            Some(c),
+        let classified = classify_move(
+            &self.boards[i],
+            &self.mv[i],
+            &self.boards[i + 1],
+            i.checked_sub(1).map(|j| &self.mv[j]),
+            MoveScore {
+                before_cp: a.cp,
+                after_cp: b.cp,
+                second_best_cp: a.cp2,
+                best_uci: a.best.as_deref(),
+                previous_class: i.checked_sub(1).and_then(|j| self.cls[j]),
+            },
         );
+        (self.acc[i], self.cls[i]) = (Some(classified.accuracy), Some(classified.class));
     }
     /// Win-chance graph; click or drag to jump to a move.
     fn graph(&mut self, ui: &mut Ui) {
@@ -1094,11 +866,16 @@ impl App {
         }
     }
     fn accu(&self, c: Color) -> Option<f64> {
-        let v: Vec<f64> = (0..self.acc.len())
+        let scores: Vec<MoveAccuracy> = (0..self.acc.len())
             .filter(|&i| self.boards[i].turn() == c)
-            .filter_map(|i| self.acc[i])
+            .filter_map(|i| {
+                Some(MoveAccuracy {
+                    accuracy: self.acc[i]?,
+                    win_pct: player_win_pct(f64::from(self.an.get(i + 1)?.as_ref()?.cp), c),
+                })
+            })
             .collect();
-        caps2_accuracy(&v)
+        game_accuracy(&scores)
     }
     fn set_ply(&mut self, n: usize) {
         let n = n.min(self.mv.len());
@@ -1517,9 +1294,9 @@ impl eframe::App for App {
                         ui.add_space(24.);
                     }
                 });
-                ui.weak(opening(&self.sans).map_or_else(
+                ui.weak(opening_for_game(&self.boards).map_or_else(
                     || "Opening: —".into(),
-                    |(eco, name)| format!("Opening: {name} ({eco})"),
+                    |opening| format!("Opening: {} ({})", opening.name, opening.eco),
                 ));
                 self.graph(ui);
                 Grid::new("cls")
@@ -1977,50 +1754,27 @@ fn main() {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn move_accuracy_softens_small_losses_and_amplifies_large_ones() {
-        let accuracy = |loss: f64| (103.1668 * (-0.04354 * loss).exp() - 3.1669).clamp(0.0, 100.0);
-        assert_eq!(move_accuracy(4.0), accuracy(4.0));
-        assert_eq!(move_accuracy(8.0), accuracy(8.0));
-        assert_eq!(move_accuracy(12.0), accuracy(12.0));
-        assert_eq!(move_accuracy(200.0), 0.0);
-    }
-    #[test]
-    fn accuracy_blends_arithmetic_and_harmonic_means() {
-        let scores = [100.0, 20.0];
-        let arithmetic = 60.0;
-        let harmonic = 2.0 / (1.0 / 100.0 + 1.0 / 20.0);
-        assert_eq!(caps2_accuracy(&[]), None);
-        assert!(
-            (caps2_accuracy(&scores).unwrap() - (0.50 * arithmetic + 0.50 * harmonic)).abs()
-                < 1e-10
-        );
-        assert!((caps2_accuracy(&[100.0]).unwrap() - 100.0).abs() < 1e-10);
-    }
+    use review::is_material_sacrifice;
     #[test]
     fn win_percentage_and_classification_thresholds() {
         assert_eq!(win_pct(0.0), 50.0);
+        assert_eq!(win_pct(10_000.0), 100.0);
+        assert_eq!(win_pct(-10_000.0), 0.0);
         assert!(win_pct(100.0) > win_pct(0.0));
         assert!(win_pct(-100.0) < win_pct(0.0));
-        assert_eq!(
-            [2.0, 2.01, 5.0, 5.01, 10.0, 10.01, 20.0, 20.01].map(|loss| loss_class(loss, false)),
-            [3, 4, 4, 6, 6, 8, 8, 9]
-        );
-        assert_eq!(loss_class(25.0, true), 2);
     }
     #[test]
-    fn opening_names_choose_the_longest_matching_line() {
-        let (boards, moves) = read_pgn(b"1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 *");
-        let sans: Vec<String> = (0..moves.len())
-            .map(|i| SanPlus::from_move(boards[i].clone(), &moves[i]).to_string())
-            .collect();
-        assert_eq!(opening(&sans), Some(("C60", "Ruy Lopez")));
+    fn opening_name_is_taken_from_the_deepest_matching_position() {
+        let (boards, _) = read_pgn(b"1. e4 e5 2. Nf3 Nc6 3. Bb5 *");
+        let opening = opening_for_game(&boards).unwrap();
+        assert_eq!(opening.eco, "C60");
+        assert!(opening.name.contains("Ruy Lopez"));
         assert!(game_rating(100.0) > game_rating(50.0));
     }
     #[test]
     fn pinned_defender_is_not_a_sacrifice() {
         let (boards, mv) = read_pgn(IMMORTAL_PGN);
-        let is_sac = |i: usize| sac(&boards[i], &mv[i], Some(ft(&mv[i - 1]).1));
+        let is_sac = |i: usize| is_material_sacrifice(&boards[i], &mv[i], Some(&mv[i - 1]));
         assert!(!is_sac(64)); // 33.Be6: the g5 knight is pinned to the king
         assert!(is_sac(40) && is_sac(46) && is_sac(58)); // 21.Rxh5, 24.Ndf5+, 30.Nxf7
     }

@@ -1,6 +1,6 @@
 [package]
 name = "chess-studio-web"
-version = "0.1.0"
+version = "3.9.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
@@ -13,6 +13,9 @@ rfd = "0.15"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = ["AudioBuffer", "AudioBufferSourceNode", "AudioContext", "AudioDestinationNode", "AudioNode", "Document", "Event", "HtmlCanvasElement", "MessageEvent", "Storage", "Window", "Worker"] }
+
+[build-dependencies]
+shakmaty = "0.27"
 
 [profile.release]
 opt-level = "s"

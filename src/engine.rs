@@ -1,4 +1,5 @@
 //! Stockfish in a Web Worker. No threads on the web, so jobs queue here and `poll` advances them.
+use crate::review::REVIEW_CONFIG;
 use eframe::egui::Context;
 use shakmaty::{fen::Fen, CastlingMode, Chess, Color, Position};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
@@ -269,7 +270,12 @@ impl Engine {
             let (limit, mpv, depth, ms) = match task.kind {
                 Kind::Play(_) => (true, 1, 18, 1000),
                 Kind::Eval => (false, 1, 18, 1000),
-                Kind::Review(_, depth) => (false, 2, depth, if depth <= 14 { 500 } else { 2500 }),
+                Kind::Review(_, depth) => (
+                    false,
+                    REVIEW_CONFIG.multipv,
+                    depth,
+                    if depth <= 14 { 500 } else { 2500 },
+                ),
             };
             self.tx(&format!("setoption name UCI_LimitStrength value {limit}"));
             if let Kind::Play(elo) = task.kind {
