@@ -7,7 +7,7 @@ Play against Stockfish and review PGN games in the browser. Written in Rust with
 ## Features
 
 - Play White or Black, engine strength 1320–3190 ELO
-- PGN analysis at depth 18 by default (22 deep) with MultiPV 2, chess.com-style labels and accuracy
+- PGN analysis with a fixed node budget (400k quick, 2M deep) with MultiPV 2, chess.com-style labels and accuracy
 - Position-based opening lookup with transpositions and ECO/name from the CC0 Lichess openings data
 - Undo, play from a reviewed position, retry your mistakes
 - FEN copy, FEN / PGN paste, hint arrow, sounds
@@ -32,26 +32,16 @@ Pushing to `main` builds and publishes to GitHub Pages. Set **Settings → Pages
 
 ## Review calculations
 
-Scores are converted from White's centipawns to the moving player's perspective; mate scores map to 100%/0%.
+Scores are converted from White's centipawns to the moving player's perspective; centipawns are clamped to ±1000 (97.5%) and mate scores map to 100%/0%.
 Move loss is the non-negative before/after win-percentage difference. Move accuracy is
-`clamp(103.1668 * exp(-0.04354 * winLoss) - 3.1669, 0, 100)`. Game accuracy averages the harmonic mean of
-move accuracies with a volatility-weighted arithmetic mean; book moves count as 100%. The configurable loss
+`clamp(103.1668 * exp(-0.04354 * winLoss) - 3.1669 + 1, 0, 100)`. Game accuracy is the Lichess formula: the mean of the harmonic mean of
+move accuracies and a volatility-weighted mean over sliding windows of the whole game's win%; book moves count as 100%. The configurable loss
 thresholds, Great/Brilliant/Miss rules and position-volatility window live in `src/review.rs`.
 
 The vendored `data/openings/a.tsv` through `e.tsv` files are CC0 from
 [`lichess-org/chess-openings`](https://github.com/lichess-org/chess-openings). `build.rs` compiles their SAN
 lines into a sorted compact position table keyed by FEN's first four fields; no runtime network access is used.
 The WebAssembly opening index is about 260 KB.
-
-## Review regression snapshots
-
-The regression tests use fixed evaluation sequences, so labels and accuracy do not depend on a Stockfish build:
-
-| PGN | Label counts | White accuracy | Black accuracy |
-|---|---|---:|---:|
-| `1. e4 e5 2. Nf3 Nc6 3. Bb5` | Book 5 | 100.0% | 100.0% |
-| `1. d4 Nf6 2. c4 e6 3. Nc3 Bb4` | Book 6 | 100.0% | 100.0% |
-| `1. e4 a6 2. Qh5 h6` | Book 2, Miss 1, Blunder 1 | 49.6% | 29.3% |
 
 ## Licenses
 

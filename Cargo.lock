@@ -454,7 +454,7 @@ dependencies = [
 
 [[package]]
 name = "chess-studio-web"
-version = "3.9.0"
+version = "3.10.0"
 dependencies = [
  "eframe",
  "js-sys",
