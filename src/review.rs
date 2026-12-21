@@ -1,6 +1,8 @@
 use shakmaty::{
-    fen::Fen, uci::UciMove, CastlingMode, Chess, Color, EnPassantMode, Move, Position, Role, Square,
+    fen::Fen, uci::UciMove, Bitboard, CastlingMode, Chess, Color, EnPassantMode, FromSetup, Move,
+    Position, Role, Square,
 };
+use std::str::FromStr;
 
 pub const CLASS_BRILLIANT: usize = 0;
 pub const CLASS_GREAT: usize = 1;
@@ -12,7 +14,8 @@ pub const CLASS_INACCURACY: usize = 6;
 pub const CLASS_MISS: usize = 7;
 pub const CLASS_MISTAKE: usize = 8;
 pub const CLASS_BLUNDER: usize = 9;
-pub const CLASS_COUNT: usize = 10;
+pub const CLASS_TRICKY: usize = 10;
+pub const CLASS_COUNT: usize = 11;
 
 pub struct ReviewConfig {
     pub cp_win_scale: f64,
@@ -291,6 +294,14 @@ pub fn classify_move(
         }
     };
 
+    let class = if matches!(class, CLASS_GOOD | CLASS_INACCURACY)
+        && is_tricky(position, played, previous_move, score.best_uci)
+    {
+        CLASS_TRICKY
+    } else {
+        class
+    };
+
     ClassifiedMove {
         class,
         accuracy: if book {
@@ -381,6 +392,76 @@ pub fn is_material_sacrifice(
     let standing = if next.is_check() { 0 } else { standing_grab(position) };
     let already = standing.max(movement.capture().map_or(0, material_value));
     offered - already >= REVIEW_CONFIG.brilliant_material_loss
+}
+
+/// chess.com "Tricky" threat: a sacrifice, a mate threat or a fork (a check counts as a target).
+/// Retreats, promotions and recaptures never count.
+fn is_threat(position: &Chess, movement: &Move, previous_move: Option<&Move>) -> bool {
+    let Some((from, to, promotion)) = normal_move(movement) else {
+        return false;
+    };
+    let me = position.turn();
+    let back = |square: Square| {
+        if me == Color::White {
+            square.rank() as i32
+        } else {
+            7 - square.rank() as i32
+        }
+    };
+    let recapture = movement.is_capture()
+        && previous_move.is_some_and(|previous| previous.is_capture() && previous.to() == to);
+    if promotion.is_some() || recapture || (!movement.is_capture() && back(to) < back(from)) {
+        return false;
+    }
+    if is_material_sacrifice(position, movement, previous_move) {
+        return true;
+    }
+    let Ok(next) = position.clone().play(movement) else {
+        return false;
+    };
+    let (board, occupied) = (next.board(), next.board().occupied());
+    let targets = (board.attacks_from(to) & board.by_color(!me))
+        .into_iter()
+        .filter(|&square| {
+            let role = board.role_at(square).unwrap();
+            role != Role::King
+                && (material_value(role) > material_value(movement.role())
+                    || (board.attacks_to(square, !me, occupied) & !Bitboard::from_square(square))
+                        .is_empty())
+        })
+        .count();
+    if targets + usize::from(next.is_check()) >= 2 {
+        return true;
+    }
+    if next.is_check() || has_mate_in_one(position) {
+        return false;
+    }
+    let mut setup = next.into_setup(EnPassantMode::Legal);
+    (setup.turn, setup.ep_square) = (me, None);
+    Chess::from_setup(setup, CastlingMode::Standard).is_ok_and(|passed| has_mate_in_one(&passed))
+}
+
+fn has_mate_in_one(position: &Chess) -> bool {
+    position.legal_moves().iter().any(|movement| {
+        position
+            .clone()
+            .play(movement)
+            .is_ok_and(|next| next.is_checkmate())
+    })
+}
+
+/// Tricky: the move is a threat and the engine's best move is not.
+fn is_tricky(
+    position: &Chess,
+    movement: &Move,
+    previous_move: Option<&Move>,
+    best_uci: Option<&str>,
+) -> bool {
+    is_threat(position, movement, previous_move)
+        && !best_uci
+            .and_then(|uci| UciMove::from_str(uci).ok())
+            .and_then(|uci| uci.to_move(position).ok())
+            .is_some_and(|best| is_threat(position, &best, previous_move))
 }
 
 fn normal_move(movement: &Move) -> Option<(Square, Square, Option<Role>)> {
@@ -741,6 +822,34 @@ mod tests {
     }
 
     #[test]
+    fn fork_that_is_not_the_best_move_is_tricky() {
+        let position: Chess = Fen::from_ascii(b"r3k3/8/8/3N4/8/8/8/4K3 w - - 0 1")
+            .unwrap()
+            .into_position(CastlingMode::Standard)
+            .unwrap();
+        let movement = San::from_ascii(b"Nc7+").unwrap().to_move(&position).unwrap();
+        let next = position.clone().play(&movement).unwrap();
+        let class = |best_uci| {
+            classify_move(
+                &position,
+                &movement,
+                &next,
+                None,
+                MoveScore {
+                    before_cp: 0,
+                    after_cp: -80,
+                    second_best_cp: None,
+                    best_uci,
+                    previous_class: None,
+                },
+            )
+            .class
+        };
+        assert_eq!(class(Some("e1e2")), CLASS_TRICKY);
+        assert_eq!(class(Some("d5c7")), CLASS_BEST);
+    }
+
+    #[test]
     fn sample_pgn_review_snapshots() {
         let ruy = snapshot(
             "1. e4 e5 2. Nf3 Nc6 3. Bb5 *",
@@ -757,11 +866,11 @@ mod tests {
             &[0, 0, 0, -400, 400],
             &[None, None, Some("e2e4"), Some("b8c6")],
         );
-        assert_eq!(ruy.0, [0, 0, 0, 0, 0, 5, 0, 0, 0, 0]);
+        assert_eq!(ruy.0, [0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0]);
         assert_eq!(ruy.1, [100.0, 100.0]);
-        assert_eq!(nimzo.0, [0, 0, 0, 0, 0, 6, 0, 0, 0, 0]);
+        assert_eq!(nimzo.0, [0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0]);
         assert_eq!(nimzo.1, [100.0, 100.0]);
-        assert_eq!(missed.0, [0, 0, 0, 0, 0, 2, 0, 1, 0, 1]);
+        assert_eq!(missed.0, [0, 0, 0, 0, 0, 2, 0, 1, 0, 1, 0]);
         assert!(missed.1[0] < 100.0 && missed.1[1] < missed.1[0]);
     }
 }

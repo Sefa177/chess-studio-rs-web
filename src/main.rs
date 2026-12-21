@@ -31,6 +31,7 @@ const CLS: [(&str, Color32, &str); CLASS_COUNT] = [
     ("✗", Color32::from_rgb(238, 107, 85), "Miss"),
     ("?", Color32::from_rgb(229, 143, 42), "Mistake"),
     ("??", Color32::from_rgb(202, 52, 49), "Blunder"),
+    ("!?", Color32::from_rgb(150, 100, 200), "Tricky"),
 ];
 const LIGHT: Color32 = Color32::from_rgb(238, 238, 210);
 const DARK: Color32 = Color32::from_rgb(118, 150, 86);
@@ -833,7 +834,7 @@ impl App {
         }
         for (i, class) in self.cls.iter().enumerate() {
             if let Some(c) = *class {
-                if c >= 6 {
+                if (6..=9).contains(&c) {
                     if let Some(a) = self.an.get(i + 1).and_then(Option::as_ref) {
                         p.circle_filled(
                             pos2(
