@@ -59,9 +59,9 @@ pub const REVIEW_CONFIG: ReviewConfig = ReviewConfig {
     mistake_loss: 20.0,
     cp_clamp: 1000.0,
     mate_floor_cp: 9_000.0,
-    brilliant_material_loss: 1,
+    brilliant_material_loss: 2,
     brilliant_before_max: 90.0,
-    brilliant_after_min: 50.0,
+    brilliant_after_min: 40.0,
     great_second_best_gap: 10.0,
     great_rescue_before_max: 45.0,
     great_rescue_after_min: 50.0,
@@ -97,7 +97,7 @@ const _: () = assert!(
         && REVIEW_CONFIG.mate_floor_cp < REVIEW_CONFIG.mate_cp as f64
         && REVIEW_CONFIG.brilliant_material_loss > 0
         && REVIEW_CONFIG.brilliant_before_max > REVIEW_CONFIG.brilliant_after_min
-        && REVIEW_CONFIG.brilliant_after_min >= 50.0
+        && REVIEW_CONFIG.brilliant_after_min > 0.0
         && REVIEW_CONFIG.great_second_best_gap > 0.0
         && REVIEW_CONFIG.great_rescue_before_max < 50.0
         && REVIEW_CONFIG.great_rescue_after_min >= 50.0
@@ -227,9 +227,12 @@ pub fn classify_move(
     score: MoveScore<'_>,
 ) -> ClassifiedMove {
     let side = position.turn();
-    let loss = move_loss(score.before_cp, score.after_cp, side);
     let played_uci = played.to_uci(CastlingMode::Standard).to_string();
     let best_move = score.best_uci == Some(played_uci.as_str());
+    let mut loss = move_loss(score.before_cp, score.after_cp, side);
+    if best_move {
+        loss.win_loss = 0.0; // the engine's own move cannot lose to the engine; ignore search noise
+    }
     let best = best_move || loss.win_loss <= REVIEW_CONFIG.best_loss;
     let second_best_gap = score.second_best_cp.map(|cp| {
         (player_win_pct(f64::from(score.before_cp), side) - player_win_pct(f64::from(cp), side))
@@ -241,11 +244,15 @@ pub fn classify_move(
     let forced_check = next.is_check()
         && position.legal_moves().len() <= REVIEW_CONFIG.forced_check_max_legal_moves;
     let book = is_book_position(next);
+    // win% if the best move had not been found: must not already be won
+    let alternative = score
+        .second_best_cp
+        .map_or(loss.before, |cp| player_win_pct(f64::from(cp), side).min(loss.before));
 
     let class = if book {
         CLASS_BOOK
     } else if (best || loss.win_loss <= REVIEW_CONFIG.excellent_loss)
-        && loss.before < REVIEW_CONFIG.brilliant_before_max
+        && alternative < REVIEW_CONFIG.brilliant_before_max
         && loss.after > REVIEW_CONFIG.brilliant_after_min
         && is_material_sacrifice(position, played, previous_move)
     {
@@ -320,6 +327,35 @@ pub fn static_exchange(position: &Chess, square: Square) -> i32 {
     (capture.capture().map_or(0, material_value) - static_exchange(&next, square)).max(0)
 }
 
+/// Most material the side to move nets by capturing a piece (pawns and king excluded as victims).
+fn best_grab(position: &Chess) -> i32 {
+    let board = position.board();
+    (board.by_color(!position.turn()))
+        .into_iter()
+        .filter(|&square| !matches!(board.role_at(square), Some(Role::Pawn | Role::King)))
+        .map(|square| static_exchange(position, square))
+        .max()
+        .unwrap_or(0)
+}
+
+/// `position` with the other side to move: what the opponent could already grab before our move.
+fn standing_grab(position: &Chess) -> i32 {
+    let fen = Fen::from_position(position.clone(), EnPassantMode::Legal).to_string();
+    let mut parts: Vec<&str> = fen.split(' ').collect();
+    if parts.len() < 4 {
+        return 0;
+    }
+    parts[1] = if parts[1] == "w" { "b" } else { "w" };
+    parts[3] = "-";
+    Fen::from_ascii(parts.join(" ").as_bytes())
+        .ok()
+        .and_then(|fen| fen.into_position::<Chess>(CastlingMode::Standard).ok())
+        .map_or(0, |flipped| best_grab(&flipped))
+}
+
+/// A real piece sacrifice: the move newly offers the opponent a knight/bishop/rook/queen worth at
+/// least `brilliant_material_loss` points net of what the move itself captured and of what the
+/// opponent could already take. Pawn grabs, recaptures, check escapes, promotions and king moves never count.
 pub fn is_material_sacrifice(
     position: &Chess,
     movement: &Move,
@@ -330,6 +366,7 @@ pub fn is_material_sacrifice(
     };
     if movement.role() == Role::King
         || promotion.is_some()
+        || position.is_check()
         || previous_move.is_some_and(|previous| {
             previous.is_capture() && previous.to() == target && movement.is_capture()
         })
@@ -339,8 +376,11 @@ pub fn is_material_sacrifice(
     let Ok(next) = position.clone().play(movement) else {
         return false;
     };
-    static_exchange(&next, target) - movement.capture().map_or(0, material_value)
-        >= REVIEW_CONFIG.brilliant_material_loss
+    let offered = best_grab(&next);
+    // a check forces the reply, so threats that stood before the move no longer compete with it
+    let standing = if next.is_check() { 0 } else { standing_grab(position) };
+    let already = standing.max(movement.capture().map_or(0, material_value));
+    offered - already >= REVIEW_CONFIG.brilliant_material_loss
 }
 
 fn normal_move(movement: &Move) -> Option<(Square, Square, Option<Role>)> {
@@ -628,7 +668,7 @@ mod tests {
         );
         assert_eq!(result.class, CLASS_GREAT);
 
-        let sacrifice_position: Chess = Fen::from_ascii(b"r3k3/8/8/8/8/8/R7/4K3 w - - 0 1")
+        let sacrifice_position: Chess = Fen::from_ascii(b"1b2k3/8/8/8/8/8/R7/4K3 w - - 0 1")
             .unwrap()
             .into_position(CastlingMode::Standard)
             .unwrap();
@@ -651,6 +691,53 @@ mod tests {
             },
         );
         assert_eq!(result.class, CLASS_BRILLIANT);
+    }
+
+    #[test]
+    fn pawn_pushes_and_pawn_grabs_are_never_sacrifices() {
+        // 1.e4 / 1.b4 style pushes, plus a pawn left en prise: none is a piece sacrifice.
+        for (fen, san) in [
+            ("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", "e4"),
+            ("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", "b4"),
+            ("4k3/8/3b4/8/8/8/1P6/4K3 w - - 0 1", "b4"),
+        ] {
+            let position: Chess = Fen::from_ascii(fen.as_bytes())
+                .unwrap()
+                .into_position(CastlingMode::Standard)
+                .unwrap();
+            let movement = San::from_ascii(san.as_bytes())
+                .unwrap()
+                .to_move(&position)
+                .unwrap();
+            assert!(!is_material_sacrifice(&position, &movement, None), "{fen} {san}");
+        }
+    }
+
+    #[test]
+    fn quiet_move_that_hangs_a_piece_is_a_sacrifice_but_saving_it_is_not() {
+        let position: Chess = Fen::from_ascii(b"4k3/8/8/8/8/8/8/R3K3 w - - 0 1")
+            .unwrap()
+            .into_position(CastlingMode::Standard)
+            .unwrap();
+        // No attackers at all: a rook move is no sacrifice.
+        let movement = San::from_ascii(b"Ra5").unwrap().to_move(&position).unwrap();
+        assert!(!is_material_sacrifice(&position, &movement, None));
+        let attacked: Chess = Fen::from_ascii(b"3bk3/8/8/8/8/8/8/R3K3 w - - 0 1")
+            .unwrap()
+            .into_position(CastlingMode::Standard)
+            .unwrap();
+        let movement = San::from_ascii(b"Ra5").unwrap().to_move(&attacked).unwrap();
+        assert!(is_material_sacrifice(&attacked, &movement, None)); // Bxa5 wins a rook for nothing
+        // Rook already attacked by the bishop: moving it to safety is no sacrifice.
+        let escaping: Chess = Fen::from_ascii(b"3bk3/8/8/R7/8/8/8/4K3 w - - 0 1")
+            .unwrap()
+            .into_position(CastlingMode::Standard)
+            .unwrap();
+        let movement = San::from_ascii(b"Ra4").unwrap().to_move(&escaping).unwrap();
+        assert!(!is_material_sacrifice(&escaping, &movement, None));
+        // Leaving it en prise while moving another piece is not newly offered.
+        let movement = San::from_ascii(b"Kd2").unwrap().to_move(&escaping).unwrap();
+        assert!(!is_material_sacrifice(&escaping, &movement, None));
     }
 
     #[test]
