@@ -1,13 +1,38 @@
-# Chess Studio (web) v3.9.0
+# Chess Studio (web) v3.10.3
+
+[Türkçe](README.tr.md) | **English**
 
 Play against Stockfish and review PGN games in the browser. Written in Rust with egui, compiled to WebAssembly.
 
 **Live:** https://sefa177.github.io/chess-studio-rs-web/
 
+## How to use
+
+Open the live site in a current desktop browser (Chrome, Edge, Firefox or Safari with WebAssembly). Nothing to install; the Stockfish engine loads with the page ("Loading engine…" in the right panel, then you can play).
+
+**Playing against Stockfish**
+1. Set the engine strength with the **ELO** slider (1320-3190).
+2. Pick your side with **Play White** or **Play Black** (this starts a new game). Press **New Game** to start over.
+3. Click a piece, then click the target square, or drag and drop. On promotion, pick the piece in the window that opens.
+4. Press `H` (**Hint**) for a hint arrow, **Undo** to take back your move, **Flip Board (F)** to turn the board, **Resign** to resign.
+5. When the game ends, use **Review Game** to analyze it and **Download PGN** to save it.
+
+**Analyzing a game**
+1. Open a `.pgn` file with **Load PGN & Analyze…**, or paste text with **Paste FEN / PGN…** and press **Load**. The star button loads a sample game.
+2. Choose the speed with **Review depth**: **Quick** (400k nodes per position) or **Deep** (2M nodes). Progress shows as "Analyzing n/total"; **Cancel** stops it.
+3. Step through moves with the `Left` / `Right` arrow keys or the move list. Each move shows its badge (`!!`, `!`, `★`, `?!`, `?`, `??`...), the engine's best move (arrow) and the accuracy % for White and Black.
+4. **Retry Mistakes** lets you solve your mistakes again; **Play From Here** continues against Stockfish from that position.
+
+**Other**
+- **Copy FEN**: copies the position's FEN to the clipboard.
+- **SF vs SF Duel**: plays two Stockfish engines with separate ELOs against each other.
+- **Dark Theme / Light Theme**: switches the theme.
+- **Sound: On/Off (M)**: toggles sound.
+
 ## Features
 
 - Play White or Black, engine strength 1320–3190 ELO
-- PGN analysis with a fixed node budget (400k quick, 2M deep) with MultiPV 2, chess.com-style labels and accuracy
+- PGN analysis with a fixed node budget (400k quick, 2M deep) with MultiPV 2, chess.com-style labels (Brilliant, Great, Best, Excellent, Good, Book, Inaccuracy, Miss, Mistake, Blunder, Tricky) and accuracy
 - Position-based opening lookup with transpositions and ECO/name from the CC0 Lichess openings data
 - Undo, play from a reviewed position, retry your mistakes
 - FEN copy, FEN / PGN paste, hint arrow, sounds
@@ -36,7 +61,7 @@ Scores are converted from White's centipawns to the moving player's perspective;
 Move loss is the non-negative before/after win-percentage difference. Move accuracy is
 `clamp(103.1668 * exp(-0.04354 * winLoss) - 3.1669 + 1, 0, 100)`. Game accuracy is the Lichess formula: the mean of the harmonic mean of
 move accuracies and a volatility-weighted mean over sliding windows of the whole game's win%; book moves count as 100%. The configurable loss
-thresholds, Great/Brilliant/Miss rules and position-volatility window live in `src/review.rs`.
+thresholds, Great/Brilliant/Miss/Tricky rules and position-volatility window live in `src/review.rs`.
 
 The vendored `data/openings/a.tsv` through `e.tsv` files are CC0 from
 [`lichess-org/chess-openings`](https://github.com/lichess-org/chess-openings). `build.rs` compiles their SAN
